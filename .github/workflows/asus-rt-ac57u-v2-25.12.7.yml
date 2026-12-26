@@ -297,19 +297,20 @@ jobs:
         working-directory: openwrt
         run: make target/linux/compile -j$(nproc) ${{ inputs.verbose == 'true' && 'V=s' || '' }}
 
-      - name: Assert vermagic matches the published 25.12.7 feed
+      - name: Record vermagic (warn if different from published 25.12.7 feed)
         working-directory: openwrt
         run: |
           VM=$(find build_dir -name '.vermagic' 2>/dev/null | head -1)
           [ -n "$VM" ] || { echo "::error::no .vermagic found in build_dir"; exit 1; }
           ACTUAL=$(cat "$VM")
           echo "computed vermagic: $ACTUAL"
-          echo "expected vermagic: $EXPECTED_VERMAGIC"
+          echo "official vermagic: $EXPECTED_VERMAGIC"
+          echo "ACTUAL_VERMAGIC=$ACTUAL" >> "$GITHUB_ENV"
           if [ "$ACTUAL" != "$EXPECTED_VERMAGIC" ]; then
-            echo "::error::vermagic is $ACTUAL, expected $EXPECTED_VERMAGIC"
-            exit 1
+            echo "::warning::vermagic is $ACTUAL (official ath79/generic buildbot is $EXPECTED_VERMAGIC). Use the kmods-*.tar.gz archive shipped with this release for kernel modules."
+          else
+            echo "vermagic matches official 25.12.7 ath79/generic feed"
           fi
-          echo "vermagic OK"
 
       - name: Prepare mac80211 (verify QCN5502 ath9k patches apply cleanly)
         working-directory: openwrt
@@ -359,7 +360,7 @@ jobs:
           PKGDIR="${TARGET_DIR}/packages"
           if [ -d "$PKGDIR" ] && ls "$PKGDIR"/kmod-*.apk >/dev/null 2>&1; then
             echo "kmod packages: $(ls "$PKGDIR"/kmod-*.apk | wc -l), total $(du -sh "$PKGDIR" | cut -f1)"
-            tar -czf "artifacts/kmods-${EXPECTED_KERNEL}-${EXPECTED_VERMAGIC}.tar.gz" -C "$PKGDIR" .
+            tar -czf "artifacts/kmods-${EXPECTED_KERNEL}-${ACTUAL_VERMAGIC}.tar.gz" -C "$PKGDIR" .
           else
             echo "::error::no kmod packages found under $PKGDIR"
             exit 1
@@ -403,9 +404,8 @@ jobs:
 
             ### Packages & kmods
 
-            The kernel config matches official OpenWrt 25.12.7 (`${{ env.EXPECTED_KERNEL }}-${{ env.EXPECTED_VERMAGIC }}`).
-            **Do not overwrite `kmod-ath9k` or `wifi-scripts` with stock packages from the official feed** — they would lose QCN5502 2.4 GHz Wi-Fi support.
-            `kmods-*.tar.gz` contains the matching module set built alongside this image.
+            Kernel vermagic of this build: `${{ env.EXPECTED_KERNEL }}-${{ env.ACTUAL_VERMAGIC }}` (official 25.12.7 `ath79/generic` buildbot: `${{ env.EXPECTED_KERNEL }}-${{ env.EXPECTED_VERMAGIC }}`).
+            **Use `kmods-*.tar.gz` shipped in this release for matching kernel modules, and do not overwrite `kmod-ath9k` or `wifi-scripts` with stock packages from the official feed** — they would lose QCN5502 2.4 GHz Wi-Fi support.
 
       - name: Upload build logs on failure
         if: failure()

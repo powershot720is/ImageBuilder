@@ -1,0 +1,830 @@
+name: Build FriendlyElec NanoPi R28S (OpenWrt 25.12.7 + AIC8800)
+# Fully self-contained GitHub Actions workflow.
+# Drop this single file into `.github/workflows/nanopi-r28s-25.12.7.yml` in ANY
+# GitHub repository (no OpenWrt fork, no extra config files, no manual patches)
+# and run it via Actions -> Run workflow (or push tag `nanopi-r28s-25.12.7-r1`).
+#
+# What it builds:
+#   1. OpenWrt 25.12.7 (r33553-be3d18fc70, tag v25.12.7) firmware image for
+#      FriendlyElec NanoPi R28S (RK3528A, rockchip/armv8) + full kmods archive,
+#      with official vermagic asserted (6.12.122-1-4efc194b1e2204eb1f0d7a0bab8995dc).
+#   2. Standalone AIC8800D80 SDIO Wi-Fi/BT .apk packages from
+#      https://github.com/akorshun/aic8800-openwrt built against the official
+#      OpenWrt 25.12.7 SDK (same kernel ABI, does not touch firmware vermagic).
+#   3. A single GitHub Release containing the firmware, kmods, and aic8800 .apk files.
+#
+# Based on:
+#   - https://github.com/akorshun/openwrt/actions/workflows/firmware-friendlyarm-nanopi-r28s-25.12.yml
+#   - https://github.com/akorshun/aic8800-openwrt
+
+on:
+  workflow_dispatch:
+    inputs:
+      verbose:
+        description: "Verbose firmware make (V=s)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      build_aic8800:
+        description: "Also build AIC8800D80 Wi-Fi/BT .apk packages"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      aic8800_repo:
+        description: "aic8800 OpenWrt package repo URL"
+        required: false
+        default: "https://github.com/akorshun/aic8800-openwrt.git"
+        type: string
+      aic8800_ref:
+        description: "aic8800 repo branch, tag, or commit"
+        required: false
+        default: "master"
+        type: string
+  push:
+    tags:
+      - 'nanopi-r28s-25.12.7-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENWRT_VERSION: "25.12.7"
+  OPENWRT_TAG: "v25.12.7"
+  OPENWRT_BASE_COMMIT: "9b2171e9c4934faed2e074f9075c26686b55b505"
+  DEVICE: friendlyarm_nanopi-r28s
+  TARGET_DIR: bin/targets/rockchip/armv8
+  DTS: rk3528-nanopi-r28s
+  # Published in targets/rockchip/armv8/kmods/ for OpenWrt 25.12.7 (r33553-be3d18fc70).
+  EXPECTED_KERNEL: 6.12.122-1
+  EXPECTED_KERNEL_VER: "6.12.122"
+  EXPECTED_VERMAGIC: 4efc194b1e2204eb1f0d7a0bab8995dc
+  # Pinned commit from akorshun/openwrt (includes PHY reset fix from MAC node).
+  R28S_PATCH_BASE_URL: https://raw.githubusercontent.com/akorshun/openwrt/3776704f/target/linux/rockchip/patches-6.12
+  PATCH_166_NAME: 166-arm64-dts-rockchip-Add-FriendlyElec-NanoPi-R28S.patch
+  PATCH_166_SHA256: fd88b6b8ecec7f40b1d83f846b30ba21063813496b6c3f1265046ce9b4dddc47
+  PATCH_167_NAME: 167-arm64-dts-rockchip-Update-LED-properties-for-NanoPi-R28S.patch
+  PATCH_167_SHA256: 306b690155d93031bdb28353b1bd969f3919d0bf7f9cf7265e6cf3a51a5c9e16
+  # Official OpenWrt 25.12.7 SDK and buildbot config.buildinfo for rockchip/armv8.
+  SDK_URL: https://downloads.openwrt.org/releases/25.12.7/targets/rockchip/armv8/openwrt-sdk-25.12.7-rockchip-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+  SDK_SHA256: 01c88a082e5507887663607cb732f4392219375717ed31358ea67eb2e5f59f9c
+  SDK_DIR: openwrt-sdk-25.12.7-rockchip-armv8_gcc-14.3.0_musl.Linux-x86_64
+  CONFIG_BUILDINFO_URL: https://downloads.openwrt.org/releases/25.12.7/targets/rockchip/armv8/config.buildinfo
+  CONFIG_BUILDINFO_SHA256: 7fbf82421ba330c779f44ccad988739737062ac3dd8dfe75f79824e21d192fc8
+
+jobs:
+  build:
+    name: rockchip/armv8 friendlyarm_nanopi-r28s (25.12.7)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Maximize build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/share/swift || true
+          sudo docker image prune --all --force || true
+          sudo apt-get clean || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools \
+            python3-dev python3 python3-pyelftools rsync swig unzip zlib1g-dev \
+            file wget zstd ccache ecj fastjar java-propose-classpath libelf-dev \
+            libncursesw5-dev libdw-dev liblz4-dev libzstd-dev libxml-parser-perl \
+            device-tree-compiler curl
+          # uboot-rockchip sets UBOOT_USE_BINMAN, and binman needs pyelftools.
+          python3 -c 'import elftools' \
+            || { echo "::error::python3-pyelftools is not importable - U-Boot binman needs it"; exit 1; }
+
+      - name: Clone OpenWrt v25.12.7
+        run: |
+          git clone --depth=1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt
+          ACTUAL_COMMIT=$(git -C openwrt rev-parse HEAD)
+          echo "OpenWrt commit: $ACTUAL_COMMIT"
+          if [ "$ACTUAL_COMMIT" != "$OPENWRT_BASE_COMMIT" ]; then
+            echo "::error::expected $OPENWRT_TAG commit $OPENWRT_BASE_COMMIT, got $ACTUAL_COMMIT"
+            exit 1
+          fi
+
+      - name: Apply NanoPi R28S support to OpenWrt 25.12.7
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+
+          # 1. Fetch DTS patches (from akorshun/openwrt @ 3776704f) and verify SHA256.
+          PD="target/linux/rockchip/patches-6.12"
+          for entry in \
+            "${PATCH_166_NAME}:${PATCH_166_SHA256}" \
+            "${PATCH_167_NAME}:${PATCH_167_SHA256}"; do
+            name="${entry%%:*}"
+            hash="${entry#*:}"
+            if [ -e "${PD}/${name}" ]; then
+              echo "::error::${PD}/${name} already exists in v${OPENWRT_VERSION}"
+              exit 1
+            fi
+            curl -fsSL --retry 3 -o "${PD}/${name}" "${R28S_PATCH_BASE_URL}/${name}"
+            echo "${hash}  ${PD}/${name}" | sha256sum -c -
+          done
+
+          # 2. Ship the matching official 25.12.7 kmods feed line in the image.
+          mkdir -p target/linux/rockchip/armv8/base-files/etc/apk/repositories.d
+          printf '%%U/targets/%%S/kmods/%s-%s/packages.adb\n' \
+            "$EXPECTED_KERNEL" "$EXPECTED_VERMAGIC" \
+            > target/linux/rockchip/armv8/base-files/etc/apk/repositories.d/distfeeds.list
+
+          # 3. Apply the board definitions (U-Boot generic-rk3528, LEDs, network, image recipe).
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          def replace_once(path: str, old: str, new: str) -> None:
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              count = text.count(old)
+              if count != 1:
+                  print(f"::error::{path}: expected 1 match for anchor, found {count}", file=sys.stderr)
+                  print("--- anchor ---\n" + old, file=sys.stderr)
+                  sys.exit(1)
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"patched {path}")
+
+          # package/boot/uboot-rockchip/Makefile (generic-rk3528 variant + target list)
+          replace_once(
+              "package/boot/uboot-rockchip/Makefile",
+              "  TPL:=rk3528_ddr_1056MHz_v1.11.bin\nendef\n\ndefine U-Boot/hinlink-h28k-rk3528\n",
+              "  TPL:=rk3528_ddr_1056MHz_v1.11.bin\nendef\n\n"
+              "# U-Boot 2025.10 has no defconfig for the NanoPi R28S, and here it only has\n"
+              "# to bring up DRAM and the SD/eMMC controller - the kernel FIT carries the\n"
+              "# right board DTB. The generic RK3528 board covers exactly that on any board\n"
+              "# following the reference design, with the debug UART at uart0 and 1500000 baud.\n"
+              "define U-Boot/generic-rk3528\n"
+              "  $(U-Boot/rk3528/Default)\n"
+              "  NAME:=Generic RK3528\n"
+              "  BUILD_DEVICES:= \\\n"
+              "    friendlyarm_nanopi-r28s\n"
+              "endef\n\n"
+              "define U-Boot/hinlink-h28k-rk3528\n",
+          )
+          replace_once(
+              "package/boot/uboot-rockchip/Makefile",
+              "  rock-pi-e-v3-rk3328 \\\n  hinlink-h28k-rk3528 \\\n",
+              "  rock-pi-e-v3-rk3328 \\\n  generic-rk3528 \\\n  hinlink-h28k-rk3528 \\\n",
+          )
+
+          # target/linux/rockchip/armv8/base-files/etc/board.d/01_leds
+          replace_once(
+              "target/linux/rockchip/armv8/base-files/etc/board.d/01_leds",
+              "case $board in\nfriendlyarm,nanopi-r2c|\\\n",
+              "case $board in\nfriendlyarm,nanopi-r28s|\\\nfriendlyarm,nanopi-r2c|\\\n",
+          )
+
+          # target/linux/rockchip/armv8/base-files/etc/board.d/02_network
+          replace_once(
+              "target/linux/rockchip/armv8/base-files/etc/board.d/02_network",
+              "\tarmsom,sige7|\\\n\tfriendlyarm,nanopi-r2c|\\\n",
+              "\tarmsom,sige7|\\\n\tfriendlyarm,nanopi-r28s|\\\n\tfriendlyarm,nanopi-r2c|\\\n",
+          )
+          replace_once(
+              "target/linux/rockchip/armv8/base-files/etc/board.d/02_network",
+              "\t\tlan_mac=$(macaddr_add \"$wan_mac\" 1)\n\t\t;;\n\tfriendlyarm,nanopi-r3s|\\\n",
+              "\t\tlan_mac=$(macaddr_add \"$wan_mac\" 1)\n\t\t;;\n\tfriendlyarm,nanopi-r28s|\\\n\tfriendlyarm,nanopi-r3s|\\\n",
+          )
+
+          # target/linux/rockchip/image/armv8.mk (kmod-r8169 only; matches commit 1fd8e851)
+          replace_once(
+              "target/linux/rockchip/image/armv8.mk",
+              "TARGET_DEVICES += friendlyarm_nanopc-t6\n\ndefine Device/friendlyarm_nanopi-r2c\n",
+              "TARGET_DEVICES += friendlyarm_nanopc-t6\n\n"
+              "define Device/friendlyarm_nanopi-r28s\n"
+              "  $(Device/rk3528)\n"
+              "  DEVICE_VENDOR := FriendlyARM\n"
+              "  DEVICE_MODEL := NanoPi R28S\n"
+              "  UBOOT_DEVICE_NAME := generic-rk3528\n"
+              "  DEVICE_PACKAGES := kmod-r8169\n"
+              "endef\n"
+              "TARGET_DEVICES += friendlyarm_nanopi-r28s\n\n"
+              "define Device/friendlyarm_nanopi-r2c\n",
+          )
+          PY
+
+      - name: Assert the R28S support and kernel config integrity
+        working-directory: openwrt
+        run: |
+          fail=0
+          chk() { [ -e "$1" ] || { echo "::error::missing $1"; fail=1; }; }
+          PD=target/linux/rockchip/patches-6.12
+          chk "$PD/$PATCH_166_NAME"
+          chk "$PD/$PATCH_167_NAME"
+          chk target/linux/rockchip/armv8/base-files/etc/apk/repositories.d/distfeeds.list
+          grep -q '^define Device/friendlyarm_nanopi-r28s$' target/linux/rockchip/image/armv8.mk \
+            || { echo "::error::armv8.mk has no Device/friendlyarm_nanopi-r28s"; fail=1; }
+          grep -q 'UBOOT_DEVICE_NAME := generic-rk3528' target/linux/rockchip/image/armv8.mk \
+            || { echo "::error::armv8.mk does not point the R28S at generic-rk3528"; fail=1; }
+          grep -q '^define U-Boot/generic-rk3528$' package/boot/uboot-rockchip/Makefile \
+            || { echo "::error::uboot-rockchip has no generic-rk3528 variant"; fail=1; }
+          grep -q '^  generic-rk3528 \\$' package/boot/uboot-rockchip/Makefile \
+            || { echo "::error::generic-rk3528 is not in UBOOT_TARGETS"; fail=1; }
+          NET=target/linux/rockchip/armv8/base-files/etc/board.d/02_network
+          LEDS=target/linux/rockchip/armv8/base-files/etc/board.d/01_leds
+          grep -q 'friendlyarm,nanopi-r28s' "$NET" \
+            || { echo "::error::$NET has no friendlyarm,nanopi-r28s entry"; fail=1; }
+          grep -q 'friendlyarm,nanopi-r28s' "$LEDS" \
+            || { echo "::error::$LEDS has no friendlyarm,nanopi-r28s entry"; fail=1; }
+          awk '/friendlyarm,nanopi-r28s/ { f=1 }
+               f && /ucidef_set_interfaces_lan_wan/ { print; exit }' "$NET" \
+            | grep -q "ucidef_set_interfaces_lan_wan 'eth1' 'eth0'" \
+            || { echo "::error::the R28S is not in the LAN=eth1/WAN=eth0 group of $NET"; fail=1; }
+          if [ -e target/linux/rockchip/base-files/etc/board.d/02_network ]; then
+            echo "::error::target-level board.d/02_network exists - armv8 shadows it"
+            fail=1
+          fi
+          if git diff --quiet "$OPENWRT_BASE_COMMIT" -- target/linux/rockchip/armv8/config-6.12 target/linux/generic/config-6.12; then
+            echo "kernel config untouched since v${OPENWRT_VERSION}"
+          else
+            echo "::error::kernel config differs from v${OPENWRT_VERSION} - the vermagic will not match"
+            fail=1
+          fi
+          [ "$fail" = 0 ] || exit 1
+          echo "R28S support verified"
+
+      - name: Update feeds
+        working-directory: openwrt
+        run: |
+          for i in 1 2 3 4; do
+            ./scripts/feeds update -a && break
+            echo "feeds update failed (attempt $i), retrying"
+            rm -rf feeds
+            sleep 30
+          done
+          ./scripts/feeds install -a
+
+      - name: Configure build (official 25.12.7 config, NanoPi R28S only)
+        working-directory: openwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_rockchip_armv8_DEVICE_friendlyarm_nanopi-r28s=y
+          CONFIG_TARGET_DEVICE_PACKAGES_rockchip_armv8_DEVICE_friendlyarm_nanopi-r28s=""
+          CONFIG_ALL_KMODS=y
+          CONFIG_DEVEL=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          CONFIG_AUTOREMOVE=y
+          CONFIG_COLLECT_KERNEL_DEBUG=y
+          CONFIG_IMAGEOPT=y
+          # CONFIG_KERNEL_KALLSYMS is not set
+          CONFIG_PACKAGE_attendedsysupgrade-common=y
+          CONFIG_PACKAGE_cgi-io=y
+          CONFIG_PACKAGE_libiwinfo=y
+          CONFIG_PACKAGE_libiwinfo-data=y
+          CONFIG_PACKAGE_liblucihttp=y
+          CONFIG_PACKAGE_liblucihttp-ucode=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-app-attendedsysupgrade=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-app-package-manager=y
+          CONFIG_PACKAGE_luci-base=y
+          CONFIG_PACKAGE_luci-lib-uqr=y
+          CONFIG_PACKAGE_luci-light=y
+          CONFIG_PACKAGE_luci-mod-admin-full=y
+          CONFIG_PACKAGE_luci-mod-network=y
+          CONFIG_PACKAGE_luci-mod-status=y
+          CONFIG_PACKAGE_luci-mod-system=y
+          CONFIG_PACKAGE_luci-proto-ipv6=y
+          CONFIG_PACKAGE_luci-proto-ppp=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-theme-bootstrap=y
+          CONFIG_PACKAGE_owut=y
+          CONFIG_PACKAGE_px5g-mbedtls=y
+          CONFIG_PACKAGE_rpcd=y
+          CONFIG_PACKAGE_rpcd-mod-file=y
+          CONFIG_PACKAGE_rpcd-mod-iwinfo=y
+          CONFIG_PACKAGE_rpcd-mod-luci=y
+          CONFIG_PACKAGE_rpcd-mod-rpcsys=y
+          CONFIG_PACKAGE_rpcd-mod-rrdns=y
+          CONFIG_PACKAGE_rpcd-mod-ucode=y
+          CONFIG_PACKAGE_ucode-mod-html=y
+          CONFIG_PACKAGE_ucode-mod-log=y
+          CONFIG_PACKAGE_ucode-mod-math=y
+          CONFIG_PACKAGE_ucode-mod-uclient=y
+          CONFIG_PACKAGE_uhttpd=y
+          CONFIG_PACKAGE_uhttpd-mod-ubus=y
+          CONFIG_REPRODUCIBLE_DEBUG_INFO=y
+          CONFIG_VERSIONOPT=y
+          CONFIG_VERSION_BUG_URL=""
+          CONFIG_VERSION_CODE=""
+          CONFIG_VERSION_DIST="OpenWrt"
+          CONFIG_VERSION_FILENAMES=y
+          CONFIG_VERSION_FIRMWARE_URL=""
+          CONFIG_VERSION_HOME_URL=""
+          CONFIG_VERSION_HWREV=""
+          CONFIG_VERSION_MANUFACTURER=""
+          CONFIG_VERSION_MANUFACTURER_URL=""
+          CONFIG_VERSION_NUMBER=""
+          CONFIG_VERSION_PRODUCT=""
+          CONFIG_VERSION_REPO="https://downloads.openwrt.org/releases/25.12.7"
+          CONFIG_VERSION_SUPPORT_URL=""
+          CONFIG_BUILD_LOG=y
+          EOF
+          make defconfig
+
+          echo "----- selected target/device -----"
+          grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|ARCH_PACKAGES)' .config || true
+          grep -E 'r28s' .config || true
+
+          fail=0
+          grep -qE "^CONFIG_TARGET(_DEVICE)?_rockchip_armv8_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::${DEVICE} is not selected after defconfig"; fail=1; }
+          grep -qx 'CONFIG_ALL_KMODS=y' .config || { echo "::error::CONFIG_ALL_KMODS lost"; fail=1; }
+          grep -qx 'CONFIG_PACKAGE_luci=y' .config \
+            || { echo "::error::CONFIG_PACKAGE_luci did not survive defconfig - is the luci feed installed?"; fail=1; }
+          grep -qE '^CONFIG_PACKAGE_kmod-r8169=[ym]' .config \
+            || { echo "::error::kmod-r8169 is not selected - the PCIe port would have no driver"; fail=1; }
+
+          if [ -s tmp/.packageinfo ]; then
+            PKGS=$(sed -n "/^define Device\/${DEVICE}\$/,/^endef\$/p" target/linux/rockchip/image/armv8.mk \
+              | sed -n 's/^  DEVICE_PACKAGES := //p')
+            echo "DEVICE_PACKAGES: ${PKGS:-(none)}"
+            for p in $PKGS; do
+              grep -qx "Package: $p" tmp/.packageinfo \
+                || { echo "::error::DEVICE_PACKAGES names $p, which is not a package on this branch"; fail=1; }
+            done
+          else
+            echo "::warning::tmp/.packageinfo is missing, cannot verify DEVICE_PACKAGES names"
+          fi
+
+          curl -fsSL --retry 3 -o /tmp/config.buildinfo "$CONFIG_BUILDINFO_URL"
+          echo "$CONFIG_BUILDINFO_SHA256  /tmp/config.buildinfo" | sha256sum -c -
+          { grep -E '^(# )?CONFIG_KERNEL_' /tmp/config.buildinfo \
+            | grep -vE 'CONFIG_KERNEL_BUILD_(USER|DOMAIN)' || true; } > /tmp/kernel-opts.want
+          echo "official CONFIG_KERNEL_* deviations:"
+          cat /tmp/kernel-opts.want
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            grep -qxF -- "$line" .config \
+              || { echo "::error::official kernel option not in our .config: $line"; fail=1; }
+          done < /tmp/kernel-opts.want
+          [ "$fail" = 0 ] || exit 1
+          echo "device selected, LuCI included, kernel options match the buildbot"
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j8
+
+      - name: Build tools
+        working-directory: openwrt
+        run: |
+          make tools/install -j$(nproc) \
+            ${{ inputs.verbose == 'true' && 'V=s' || '' }} || \
+            make tools/install -j1 V=s
+
+      - name: Build toolchain
+        working-directory: openwrt
+        run: |
+          make toolchain/install -j$(nproc) \
+            ${{ inputs.verbose == 'true' && 'V=s' || '' }} || \
+            make toolchain/install -j1 V=s
+
+      - name: Prepare the kernel tree
+        working-directory: openwrt
+        run: |
+          make target/linux/prepare -j$(nproc) V=s 2>&1 | tail -80
+          KSRC=$(find build_dir/target-* -maxdepth 2 -type d -name 'linux-6.12*' | head -1)
+          [ -n "$KSRC" ] || { echo "::error::prepared kernel tree not found"; exit 1; }
+          DTSF="$KSRC/arch/arm64/boot/dts/rockchip/${DTS}.dts"
+          [ -f "$DTSF" ] \
+            || { echo "::error::${DTS}.dts is not in the prepared tree - patch 166 did not apply"; exit 1; }
+          grep -q "${DTS}.dtb" "$KSRC/arch/arm64/boot/dts/rockchip/Makefile" \
+            || { echo "::error::${DTS}.dtb is not in the kernel dts Makefile - the DTB would never be built"; exit 1; }
+          grep -q 'led-boot = &sys_led;' "$DTSF" \
+            || { echo "::error::the OpenWrt LED aliases are missing - patch 167 did not apply"; exit 1; }
+          echo "both DTS patches applied"
+
+      - name: Build kernel and modules
+        working-directory: openwrt
+        run: make target/linux/compile -j$(nproc) ${{ inputs.verbose == 'true' && 'V=s' || '' }}
+
+      - name: Assert vermagic matches the published 25.12.7 feed
+        working-directory: openwrt
+        run: |
+          VM=$(find build_dir -name '.vermagic' 2>/dev/null | head -1)
+          [ -n "$VM" ] || { echo "::error::no .vermagic found in build_dir"; exit 1; }
+          ACTUAL=$(cat "$VM")
+          echo "computed vermagic: $ACTUAL"
+          echo "expected vermagic: $EXPECTED_VERMAGIC"
+          if [ "$ACTUAL" != "$EXPECTED_VERMAGIC" ]; then
+            echo "::error::vermagic is $ACTUAL, expected $EXPECTED_VERMAGIC"
+            echo "The kernel config drifted from the official one; compare against"
+            echo "$CONFIG_BUILDINFO_URL"
+            exit 1
+          fi
+          echo "vermagic OK"
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: make -j$(nproc) ${{ inputs.verbose == 'true' && 'V=s' || '' }}
+
+      - name: Verify the built DTB
+        working-directory: openwrt
+        run: |
+          KDTB=$(find build_dir -name "image-${DTS}.dtb" 2>/dev/null | head -1)
+          [ -n "$KDTB" ] || KDTB=$(find build_dir -name "${DTS}.dtb" 2>/dev/null | head -1)
+          [ -n "$KDTB" ] || { echo "::error::no ${DTS}.dtb found in build_dir"; exit 1; }
+          echo "DTB: $KDTB"
+          fail=0
+          dtc -I dtb -O dts "$KDTB" > /tmp/r28s.dts 2>/dev/null \
+            || { echo "::error::the DTB does not decompile"; exit 1; }
+          grep -q 'model = "FriendlyElec NanoPi R28S"' /tmp/r28s.dts \
+            || { echo "::error::DTB model string is wrong"; fail=1; }
+          node_ok() {
+            awk -v n="$1" '
+              $0 ~ "^\t*"n" \\{" { d=1 }
+              d && /status = "okay"/ { found=1 }
+              d && /^\t*\};/ { d=0 }
+              END { exit !found }
+            ' /tmp/r28s.dts
+          }
+          for n in "ethernet@ffbe0000" "pcie@fe000000" "phy@ffdc0000"; do
+            node_ok "$n" || { echo "::error::$n is not enabled in the DTB"; fail=1; }
+          done
+          [ "$fail" = 0 ] || exit 1
+          echo "DTB describes the R28S with gmac1, pcie and combphy enabled"
+
+      - name: Verify the shipped kmods feed line
+        working-directory: openwrt
+        run: |
+          DF=$(find build_dir -path '*/etc/apk/repositories.d/distfeeds.list' 2>/dev/null | head -1)
+          [ -n "$DF" ] || { echo "::error::generated distfeeds.list not found"; exit 1; }
+          echo "----- generated distfeeds.list -----"
+          cat "$DF"
+          WANT="/targets/rockchip/armv8/kmods/${EXPECTED_KERNEL}-${EXPECTED_VERMAGIC}/packages.adb"
+          grep -qF "$WANT" "$DF" || { echo "::error::distfeeds.list does not carry $WANT"; exit 1; }
+          echo "kmods feed line OK"
+
+      - name: List output
+        if: always()
+        working-directory: openwrt
+        run: |
+          echo "----- ${TARGET_DIR} -----"
+          ls -lh "${TARGET_DIR}/" || true
+          df -h
+
+      - name: Collect artifacts
+        if: success()
+        working-directory: openwrt
+        run: |
+          mkdir -p artifacts
+          cp -v "${TARGET_DIR}"/*nanopi-r28s* artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/sha256sums artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/profiles.json artifacts/ 2>/dev/null || true
+          cp -v .config artifacts/build.config 2>/dev/null || true
+          PKGDIR="${TARGET_DIR}/packages"
+          if [ -d "$PKGDIR" ] && ls "$PKGDIR"/kmod-*.apk >/dev/null 2>&1; then
+            echo "kmod packages: $(ls "$PKGDIR"/kmod-*.apk | wc -l), total $(du -sh "$PKGDIR" | cut -f1)"
+            tar -czf "artifacts/kmods-${EXPECTED_KERNEL}-${EXPECTED_VERMAGIC}.tar.gz" -C "$PKGDIR" .
+          else
+            echo "::error::no kmod packages found under $PKGDIR"
+            exit 1
+          fi
+          ls -lh artifacts/
+          ls artifacts/ | grep -q 'sysupgrade.img.gz' \
+            || { echo "::error::no sysupgrade image was produced"; exit 1; }
+
+      - name: Upload firmware artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanopi-r28s-${{ env.OPENWRT_VERSION }}-${{ github.ref_name }}
+          path: openwrt/artifacts/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.ref_name }}
+          path: |
+            openwrt/logs/
+            openwrt/.config
+          retention-days: 14
+          if-no-files-found: ignore
+
+  build-aic8800:
+    name: aic8800 sdio apk (25.12.7 rockchip/armv8)
+    if: github.event_name != 'workflow_dispatch' || inputs.build_aic8800 != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Clone aic8800-openwrt
+        run: |
+          REPO="${{ inputs.aic8800_repo || 'https://github.com/akorshun/aic8800-openwrt.git' }}"
+          REF="${{ inputs.aic8800_ref || 'master' }}"
+          echo "Cloning $REPO @ $REF"
+          git -c core.autocrlf=false clone --depth=1 --branch "$REF" "$REPO" aic8800-src \
+            || { git -c core.autocrlf=false clone "$REPO" aic8800-src && git -C aic8800-src checkout "$REF"; }
+          git -C aic8800-src log -1 --oneline
+
+      - name: Assert the patches survived checkout byte for byte
+        run: |
+          fail=0
+          for f in 020-wireless-6.16 030-update-firmware-path \
+                   050-log-level 080-fix-export-symbols-conflict; do
+            p="aic8800-src/package/aic8800/patches/$f.patch"
+            if grep -qU $'\r' "$p"; then
+              echo "  $f.patch: CRLF intact"
+            else
+              echo "::error::$p lost its CRLF line endings - quilt will reject it"
+              fail=1
+            fi
+          done
+          [ "$fail" = 0 ] || exit 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools python3-dev \
+            python3 python3-pyelftools rsync swig unzip zlib1g-dev file wget zstd \
+            ccache libelf-dev libdw-dev liblz4-dev libzstd-dev libxml-parser-perl curl
+          python3 -c 'import elftools' \
+            || { echo "::error::python3-pyelftools is not importable - the package prereq pass needs it"; exit 1; }
+
+      - name: Fetch and unpack the official 25.12.7 SDK
+        run: |
+          curl -fsSL --retry 3 -o sdk.tar.zst "$SDK_URL"
+          echo "$SDK_SHA256  sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf sdk.tar.zst
+          [ -d "$SDK_DIR" ] || { echo "::error::unpacked SDK directory $SDK_DIR not found"; exit 1; }
+          rm -f sdk.tar.zst
+          echo "----- SDK feeds.conf.default -----"
+          cat "$SDK_DIR/feeds.conf.default"
+
+      - name: Add aic8800 as a feed
+        run: |
+          cd "$SDK_DIR"
+          grep -q '^src-git --root=package base ' feeds.conf.default \
+            || { echo "::error::the SDK has no base feed - kmod-cfg80211 would be unresolvable"; exit 1; }
+          cp feeds.conf.default feeds.conf
+          echo "src-link aic8800 ${GITHUB_WORKSPACE}/aic8800-src/package" >> feeds.conf
+          cat feeds.conf
+
+      - name: Update feeds
+        run: |
+          cd "$SDK_DIR"
+          for i in 1 2 3 4; do
+            ./scripts/feeds update -a && break
+            echo "feeds update failed (attempt $i), retrying"
+            rm -rf feeds
+            sleep 30
+          done
+          ./scripts/feeds install -a
+
+      - name: Configure
+        run: |
+          cd "$SDK_DIR"
+          {
+            echo 'CONFIG_PACKAGE_kmod-aic8800-sdio=m'
+            echo 'CONFIG_PACKAGE_aic8800-sdio-firmware=y'
+            echo 'CONFIG_AIC8800_SDIO_BT_SUPPORT=y'
+            echo 'CONFIG_BUILD_LOG=y'
+            echo '# CONFIG_PACKAGE_kmod-aic8800-pcie is not set'
+            echo '# CONFIG_PACKAGE_kmod-aic8800-usb is not set'
+            echo '# CONFIG_PACKAGE_kmod-aic8800-btusb is not set'
+            echo '# CONFIG_PACKAGE_aic8800-pcie-firmware is not set'
+            echo '# CONFIG_PACKAGE_aic8800-usb-firmware is not set'
+          } > .config
+          make defconfig
+
+          fail=0
+          grep -qx 'CONFIG_PACKAGE_kmod-aic8800-sdio=m' .config \
+            || { echo "::error::kmod-aic8800-sdio is not selected after defconfig"; fail=1; }
+          grep -qE '^CONFIG_PACKAGE_aic8800-sdio-firmware=[ym]' .config \
+            || { echo "::error::aic8800-sdio-firmware is not selected after defconfig"; fail=1; }
+          grep -qE '^CONFIG_PACKAGE_kmod-cfg80211=[ym]' .config \
+            || { echo "::error::kmod-cfg80211 did not get pulled in - is the base feed installed?"; fail=1; }
+          for p in kmod-aic8800-pcie kmod-aic8800-usb kmod-aic8800-btusb \
+                   aic8800-pcie-firmware aic8800-usb-firmware; do
+            if grep -qE "^CONFIG_PACKAGE_$p=[ym]" .config; then
+              echo "::error::$p came back on after defconfig - only the SDIO variant should build"
+              fail=1
+            fi
+          done
+          [ "$fail" = 0 ] || exit 1
+          echo "----- selected aic8800 / mac80211 options -----"
+          grep -E 'aic8800|cfg80211|mac80211=' .config || true
+
+      - name: Build aic8800
+        # Always pass V=s so any API mismatch with mac80211 backports 6.18.67
+        # (vs 6.18.26 in 25.12.5) is immediately visible in the log.
+        run: |
+          cd "$SDK_DIR"
+          make package/aic8800/compile -j$(nproc) V=s
+
+      - name: Assert the kernel ABI matches the published 25.12.7 feed
+        run: |
+          cd "$SDK_DIR"
+          ACTUAL=$(grep 'LINUX_VERMAGIC' include/kernel.mk | grep -oE '[0-9a-f]{32}' | head -1) || true
+          [ -n "$ACTUAL" ] \
+            || { echo "::error::could not read LINUX_VERMAGIC out of the SDK's include/kernel.mk"; exit 1; }
+          echo "SDK vermagic:      $ACTUAL"
+          echo "expected vermagic: $EXPECTED_VERMAGIC"
+          [ "$ACTUAL" = "$EXPECTED_VERMAGIC" ] \
+            || { echo "::error::vermagic is $ACTUAL, expected $EXPECTED_VERMAGIC - the module would not load on a stock image"; exit 1; }
+
+          APK=$(find bin -name 'kmod-aic8800-sdio-*.apk' | head -1)
+          [ -n "$APK" ] || { echo "::error::kmod-aic8800-sdio apk was not produced"; exit 1; }
+          echo "package: $APK"
+          DEP=$(staging_dir/host/bin/apk adbdump "$APK" 2>/dev/null \
+                | grep -oE "kernel=[0-9.]+~[0-9a-f]{32}-r[0-9]+" | head -1) || true
+          if [ -n "$DEP" ]; then
+            echo "declared dependency: $DEP"
+            case "$DEP" in
+              *"~$EXPECTED_VERMAGIC-"*)
+                echo "the package depends on the published kernel ABI" ;;
+              *)
+                echo "::error::the package declares $DEP, which is not ~$EXPECTED_VERMAGIC"
+                exit 1 ;;
+            esac
+          else
+            echo "::warning::could not read the package metadata with apk; the SDK vermagic check above already gates this"
+          fi
+
+      - name: Verify the built modules and firmware
+        run: |
+          cd "$SDK_DIR"
+          fail=0
+          for m in aic8800_bsp aic8800_fdrv; do
+            f=$(find build_dir -name "$m.ko" 2>/dev/null | head -1) || true
+            if [ -z "$f" ]; then
+              echo "::error::$m.ko was not built"
+              fail=1
+              continue
+            fi
+            vm=$(strings "$f" | grep -m1 '^vermagic=') || true
+            echo "--- $m.ko: ${vm:-(no vermagic string)}"
+            case "$vm" in
+              *"${EXPECTED_KERNEL_VER}"*aarch64*) ;;
+              *) echo "::error::$m.ko was not built for ${EXPECTED_KERNEL_VER}/aarch64"; fail=1 ;;
+            esac
+          done
+
+          for p in kmod-aic8800-sdio aic8800-sdio-firmware; do
+            a=$(find bin -name "$p-*.apk" | head -1) || true
+            if [ -z "$a" ]; then
+              echo "::error::$p apk was not produced"
+              fail=1
+              continue
+            fi
+            echo "--- $a"
+            if [ "$p" = aic8800-sdio-firmware ]; then
+              dump=$(staging_dir/host/bin/apk adbdump "$a" 2>/dev/null) || true
+              if [ -n "$dump" ]; then
+                n=$(printf '%s\n' "$dump" | grep -ci '8800d80') || true
+                echo "    ${n:-0} D80 firmware entries"
+                [ "${n:-0}" -gt 0 ] \
+                  || { echo "::error::the firmware package carries no aic8800D80 blobs"; fail=1; }
+              else
+                echo "::warning::could not read $a with apk; falling back to the source tree"
+                d=$(find build_dir -type d -path '*SDIO/driver_fw/fw/aic8800D80' | head -1) || true
+                [ -n "$d" ] \
+                  || { echo "::error::no aic8800D80 firmware directory in the vendor source either"; fail=1; }
+              fi
+            fi
+          done
+          [ "$fail" = 0 ] || exit 1
+
+      - name: Collect aic8800 artifacts
+        if: success()
+        run: |
+          mkdir -p aic8800-artifacts
+          find "$SDK_DIR/bin" -name '*aic8800*.apk' -exec cp -v {} aic8800-artifacts/ \;
+          cp -v "$SDK_DIR/.config" aic8800-artifacts/aic8800-build.config
+          ( cd aic8800-artifacts && sha256sum *.apk > aic8800-sha256sums )
+          ls -lh aic8800-artifacts/
+          ls aic8800-artifacts/ | grep -q 'kmod-aic8800-sdio' \
+            || { echo "::error::no kmod-aic8800-sdio apk in the artifacts"; exit 1; }
+          ls aic8800-artifacts/ | grep -q 'aic8800-sdio-firmware' \
+            || { echo "::error::no aic8800-sdio-firmware apk in the artifacts"; exit 1; }
+
+      - name: Upload aic8800 artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aic8800-${{ env.OPENWRT_VERSION }}-rockchip-armv8-${{ github.ref_name }}
+          path: aic8800-artifacts/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload aic8800 build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aic8800-build-logs-${{ github.ref_name }}
+          path: |
+            ${{ env.SDK_DIR }}/logs/
+            ${{ env.SDK_DIR }}/.config
+          retention-days: 14
+          if-no-files-found: ignore
+
+  release:
+    name: Create GitHub Release (25.12.7)
+    needs: [build, build-aic8800]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nanopi-r28s-${{ env.OPENWRT_VERSION }}-${{ github.ref_name }}
+          path: artifacts/
+
+      - name: Download aic8800 artifacts
+        if: needs.build-aic8800.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: aic8800-${{ env.OPENWRT_VERSION }}-rockchip-armv8-${{ github.ref_name }}
+          path: artifacts/
+
+      - name: List release assets
+        run: ls -lh artifacts/
+
+      - name: Build release notes
+        run: |
+          if [ "${{ needs.build-aic8800.result }}" = "success" ]; then
+            AIC_NOTE='Included in this release (`aic8800-sdio-firmware-*.apk`, `kmod-aic8800-sdio-*.apk`). Built against the official 25.12.7 SDK so the kernel ABI matches exactly.'
+          elif [ "${{ needs.build-aic8800.result }}" = "skipped" ]; then
+            AIC_NOTE='Not built in this run (`build_aic8800=false`).'
+          else
+            AIC_NOTE='WARNING: The `build-aic8800` job failed in this run (check the Actions logs — OpenWrt 25.12.7 ships mac80211 backports 6.18.67 vs 6.18.26 in 25.12.5).'
+          fi
+          cat > /tmp/release-body.md <<EOF
+          OpenWrt **${OPENWRT_VERSION}** for the **FriendlyElec NanoPi R28S** (Rockchip RK3528A).
+
+          Built from official \`openwrt/openwrt\` tag \`${OPENWRT_TAG}\` (\`${OPENWRT_BASE_COMMIT}\`, \`r33553-be3d18fc70\`) with NanoPi R28S support applied automatically from \`akorshun/openwrt\` (\`3776704f\`).
+
+          ### Flashing
+
+          Write \`*-squashfs-sysupgrade.img.gz\` (gunzipped) to a microSD card and boot
+          from it. The board can also be put in maskrom mode with the MASK button and
+          flashed to eMMC over the USB-C port with \`rkdeveloptool\`.
+
+          Serial console is the debug USB-C jack, **1500000 8N1** - not 115200.
+
+          ### Ports
+
+          * **WAN** is the jack on the on-SoC GMAC (RTL8211F), **LAN** the one behind
+            the PCIe controller (RTL8111H). MAC addresses are derived from the card ID,
+            so they are stable across reboots but travel with the card.
+          * The USB-C jack is 5 V input plus maskrom/eMMC flashing only; it is
+            configured device-only. There is no USB host port.
+
+          ### Wi-Fi 6 / Bluetooth (AIC8800D80 SDIO)
+
+          ${AIC_NOTE}
+
+          \`\`\`sh
+          apk add --allow-untrusted ./aic8800-sdio-firmware-*.apk ./kmod-aic8800-sdio-*.apk
+          apk add wpad-basic-mbedtls        # if the image has no supplicant yet
+          reboot
+          \`\`\`
+
+          Bluetooth over SDIO is compiled in (\`AIC8800_SDIO_BT_SUPPORT=y\`); apk pulls
+          \`kmod-bluetooth\` in automatically.
+
+          ### kmod packages
+
+          The kernel config here is the official ${OPENWRT_VERSION} one, and the build asserts
+          its vermagic equals the published \`${EXPECTED_KERNEL}-${EXPECTED_VERMAGIC}\`,
+          so **kmod-\\* packages from the official ${OPENWRT_VERSION} feed install as-is**. The
+          image ships that feed in \`/etc/apk/repositories.d/distfeeds.list\`.
+          \`kmods-*.tar.gz\` here is the same module set built alongside the image, for
+          offline installs.
+          EOF
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('nanopi-r28s-25.12.7-build-{0}', github.run_number) }}
+          name: FriendlyElec NanoPi R28S - OpenWrt 25.12.7 (${{ github.ref_name }})
+          files: artifacts/*
+          body_path: /tmp/release-body.md

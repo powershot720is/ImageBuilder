@@ -1,0 +1,604 @@
+name: Build FriendlyElec NanoPi R28S FULL (OpenWrt 25.12.7 + AWG 3.1 + AIC8800)
+# Self-contained GitHub Actions workflow for FriendlyElec NanoPi R28S (RK3528A)
+# OpenWrt 25.12.7 with:
+#   1. AmneziaWG 3.1 built from https://github.com/Slava-Shchipunov/awg-openwrt
+#      (kmod-amneziawg v3.1.20261113-02, amneziawg-tools v3.1.20260812,
+#      luci-proto-amneziawg v3.1.0, luci-i18n-amneziawg-ru)
+#   2. Built-in AIC8800D80 SDIO Wi-Fi 6 / BT from akorshun/aic8800-openwrt
+#      (compiled in the SAME build tree so its vermagic matches the image 100%)
+#   3. dnsmasq -> dnsmasq-full
+#   4. USB modems: usbutils, kmod-usb-net-cdc-mbim, luci-proto-mbim, mbim-utils,
+#      qmi-utils, luci-proto-qmi, kmod-usb-net-qmi-wwan,
+#      kmod-usb-serial-option, kmod-usb-net-rndis
+#   5. Extra packages: xtables-nft, kmod-ath9k-htc (+ ath9k-htc-firmware), nano,
+#      ttyd, luci-app-ttyd, socat, luci-app-advanced-reboot, htop, openconnect
+#      (OpenSSL backend), luci-proto-openconnect, curl, ethtool, parted, losetup,
+#      resize2fs, blkid, kmod-nft-tproxy
+#
+# Kept separate from `nanopi-r28s-25.12.7.yml` so the minimal stock-ABI build
+# and release remain untouched.
+
+on:
+  workflow_dispatch:
+    inputs:
+      verbose:
+        description: "Verbose make (V=s)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      awg_ref:
+        description: "Slava-Shchipunov/awg-openwrt ref (commit/branch/tag)"
+        required: false
+        default: "7125b719f73e34e45432a6c4fa34f28eec35a05c"
+        type: string
+      aic8800_ref:
+        description: "akorshun/aic8800-openwrt ref (branch/tag/commit)"
+        required: false
+        default: "master"
+        type: string
+  push:
+    tags:
+      - 'nanopi-r28s-25.12.7-full-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENWRT_VERSION: "25.12.7"
+  OPENWRT_TAG: "v25.12.7"
+  OPENWRT_BASE_COMMIT: "9b2171e9c4934faed2e074f9075c26686b55b505"
+  DEVICE: friendlyarm_nanopi-r28s
+  TARGET_DIR: bin/targets/rockchip/armv8
+  DTS: rk3528-nanopi-r28s
+  EXPECTED_KERNEL: 6.12.122-1
+  EXPECTED_KERNEL_VER: "6.12.122"
+  OFFICIAL_VERMAGIC: 4efc194b1e2204eb1f0d7a0bab8995dc
+  R28S_PATCH_BASE_URL: https://raw.githubusercontent.com/akorshun/openwrt/3776704f/target/linux/rockchip/patches-6.12
+  PATCH_166_NAME: 166-arm64-dts-rockchip-Add-FriendlyElec-NanoPi-R28S.patch
+  PATCH_166_SHA256: fd88b6b8ecec7f40b1d83f846b30ba21063813496b6c3f1265046ce9b4dddc47
+  PATCH_167_NAME: 167-arm64-dts-rockchip-Update-LED-properties-for-NanoPi-R28S.patch
+  PATCH_167_SHA256: 306b690155d93031bdb28353b1bd969f3919d0bf7f9cf7265e6cf3a51a5c9e16
+  CONFIG_BUILDINFO_URL: https://downloads.openwrt.org/releases/25.12.7/targets/rockchip/armv8/config.buildinfo
+  CONFIG_BUILDINFO_SHA256: 7fbf82421ba330c779f44ccad988739737062ac3dd8dfe75f79824e21d192fc8
+
+jobs:
+  build:
+    name: rockchip/armv8 NanoPi R28S FULL (25.12.7 + AWG 3.1 + AIC8800)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Maximize build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/share/swift || true
+          sudo docker image prune --all --force || true
+          sudo apt-get clean || true
+          df -h
+
+      - name: Install build dependencies
+        timeout-minutes: 10
+        run: |
+          APT_OPTS="-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          ok=0
+          for i in 1 2 3; do
+            if sudo apt-get $APT_OPTS update && \
+               sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y --no-install-recommends \
+                 build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+                 gettext git libncurses-dev libssl-dev python3-setuptools \
+                 python3-dev python3 python3-pyelftools rsync swig unzip zlib1g-dev \
+                 file wget zstd ccache ecj fastjar java-propose-classpath libelf-dev \
+                 libncursesw5-dev libdw-dev liblz4-dev libzstd-dev libxml-parser-perl \
+                 device-tree-compiler curl; then
+              ok=1
+              break
+            fi
+            echo "apt-get failed (attempt $i), retrying..."
+            sleep 10
+          done
+          [ "$ok" = 1 ] || { echo "::error::apt-get failed after 3 attempts"; exit 1; }
+          python3 -c 'import elftools' \
+            || { echo "::error::python3-pyelftools is not importable - U-Boot binman needs it"; exit 1; }
+
+      - name: Clone OpenWrt v25.12.7
+        run: |
+          git clone --depth=1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt
+          ACTUAL_COMMIT=$(git -C openwrt rev-parse HEAD)
+          echo "OpenWrt commit: $ACTUAL_COMMIT"
+          if [ "$ACTUAL_COMMIT" != "$OPENWRT_BASE_COMMIT" ]; then
+            echo "::error::expected $OPENWRT_TAG commit $OPENWRT_BASE_COMMIT, got $ACTUAL_COMMIT"
+            exit 1
+          fi
+
+      - name: Clone AWG 3.1 and AIC8800 package sources
+        run: |
+          set -euo pipefail
+          AWG_REF="${{ inputs.awg_ref || '7125b719f73e34e45432a6c4fa34f28eec35a05c' }}"
+          AIC_REF="${{ inputs.aic8800_ref || 'master' }}"
+
+          git clone https://github.com/Slava-Shchipunov/awg-openwrt.git awg-src
+          git -C awg-src checkout "$AWG_REF"
+          echo "awg-openwrt commit:"
+          git -C awg-src log -1 --oneline
+
+          git -c core.autocrlf=false clone --depth=1 --branch "$AIC_REF" https://github.com/akorshun/aic8800-openwrt.git aic8800-src \
+            || { git -c core.autocrlf=false clone https://github.com/akorshun/aic8800-openwrt.git aic8800-src && git -C aic8800-src checkout "$AIC_REF"; }
+          echo "aic8800-openwrt commit:"
+          git -C aic8800-src log -1 --oneline
+
+          # Verify CRLF context lines in aic8800 patches survived checkout.
+          fail=0
+          for f in 020-wireless-6.16 030-update-firmware-path \
+                   050-log-level 080-fix-export-symbols-conflict; do
+            p="aic8800-src/package/aic8800/patches/$f.patch"
+            if grep -qU $'\r' "$p"; then
+              echo "  $f.patch: CRLF intact"
+            else
+              echo "::error::$p lost its CRLF line endings"
+              fail=1
+            fi
+          done
+          [ "$fail" = 0 ] || exit 1
+
+      - name: Apply NanoPi R28S board support to OpenWrt 25.12.7
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          PD="target/linux/rockchip/patches-6.12"
+          for entry in \
+            "${PATCH_166_NAME}:${PATCH_166_SHA256}" \
+            "${PATCH_167_NAME}:${PATCH_167_SHA256}"; do
+            name="${entry%%:*}"
+            hash="${entry#*:}"
+            if [ -e "${PD}/${name}" ]; then
+              echo "::error::${PD}/${name} already exists in v${OPENWRT_VERSION}"
+              exit 1
+            fi
+            curl -fsSL --retry 3 -o "${PD}/${name}" "${R28S_PATCH_BASE_URL}/${name}"
+            echo "${hash}  ${PD}/${name}" | sha256sum -c -
+          done
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          def replace_once(path: str, old: str, new: str) -> None:
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              count = text.count(old)
+              if count != 1:
+                  print(f"::error::{path}: expected 1 match for anchor, found {count}", file=sys.stderr)
+                  sys.exit(1)
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"patched {path}")
+
+          replace_once(
+              "package/boot/uboot-rockchip/Makefile",
+              "  TPL:=rk3528_ddr_1056MHz_v1.11.bin\nendef\n\ndefine U-Boot/hinlink-h28k-rk3528\n",
+              "  TPL:=rk3528_ddr_1056MHz_v1.11.bin\nendef\n\n"
+              "define U-Boot/generic-rk3528\n"
+              "  $(U-Boot/rk3528/Default)\n"
+              "  NAME:=Generic RK3528\n"
+              "  BUILD_DEVICES:= \\\n"
+              "    friendlyarm_nanopi-r28s\n"
+              "endef\n\n"
+              "define U-Boot/hinlink-h28k-rk3528\n",
+          )
+          replace_once(
+              "package/boot/uboot-rockchip/Makefile",
+              "  rock-pi-e-v3-rk3328 \\\n  hinlink-h28k-rk3528 \\\n",
+              "  rock-pi-e-v3-rk3328 \\\n  generic-rk3528 \\\n  hinlink-h28k-rk3528 \\\n",
+          )
+          replace_once(
+              "target/linux/rockchip/armv8/base-files/etc/board.d/01_leds",
+              "case $board in\nfriendlyarm,nanopi-r2c|\\\n",
+              "case $board in\nfriendlyarm,nanopi-r28s|\\\nfriendlyarm,nanopi-r2c|\\\n",
+          )
+          replace_once(
+              "target/linux/rockchip/armv8/base-files/etc/board.d/02_network",
+              "\tarmsom,sige7|\\\n\tfriendlyarm,nanopi-r2c|\\\n",
+              "\tarmsom,sige7|\\\n\tfriendlyarm,nanopi-r28s|\\\n\tfriendlyarm,nanopi-r2c|\\\n",
+          )
+          replace_once(
+              "target/linux/rockchip/armv8/base-files/etc/board.d/02_network",
+              "\t\tlan_mac=$(macaddr_add \"$wan_mac\" 1)\n\t\t;;\n\tfriendlyarm,nanopi-r3s|\\\n",
+              "\t\tlan_mac=$(macaddr_add \"$wan_mac\" 1)\n\t\t;;\n\tfriendlyarm,nanopi-r28s|\\\n\tfriendlyarm,nanopi-r3s|\\\n",
+          )
+          replace_once(
+              "target/linux/rockchip/image/armv8.mk",
+              "TARGET_DEVICES += friendlyarm_nanopc-t6\n\ndefine Device/friendlyarm_nanopi-r2c\n",
+              "TARGET_DEVICES += friendlyarm_nanopc-t6\n\n"
+              "define Device/friendlyarm_nanopi-r28s\n"
+              "  $(Device/rk3528)\n"
+              "  DEVICE_VENDOR := FriendlyARM\n"
+              "  DEVICE_MODEL := NanoPi R28S\n"
+              "  UBOOT_DEVICE_NAME := generic-rk3528\n"
+              "  DEVICE_PACKAGES := kmod-r8169\n"
+              "endef\n"
+              "TARGET_DEVICES += friendlyarm_nanopi-r28s\n\n"
+              "define Device/friendlyarm_nanopi-r2c\n",
+          )
+          PY
+
+      - name: Update feeds and add AWG 3.1 + AIC8800 packages
+        working-directory: openwrt
+        run: |
+          for i in 1 2 3 4; do
+            ./scripts/feeds update -a && break
+            echo "feeds update failed (attempt $i), retrying"
+            rm -rf feeds
+            sleep 30
+          done
+          ./scripts/feeds install -a
+
+          # Install AWG 3.1 packages (same layout as Slava-Shchipunov/awg-openwrt build-module.yml).
+          cp -a ../awg-src/kmod-amneziawg package/
+          cp -a ../awg-src/amneziawg-tools package/
+          cp -a ../awg-src/luci-proto-amneziawg package/
+
+          # Install AIC8800 package preserving patch line endings byte-for-byte.
+          cp -a ../aic8800-src/package/aic8800 package/
+
+          ls -la package/kmod-amneziawg package/amneziawg-tools package/luci-proto-amneziawg package/aic8800
+
+      - name: Configure build (25.12.7 + R28S + AWG 3.1 + AIC8800 + extra packages)
+        working-directory: openwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_rockchip_armv8_DEVICE_friendlyarm_nanopi-r28s=y
+          CONFIG_TARGET_DEVICE_PACKAGES_rockchip_armv8_DEVICE_friendlyarm_nanopi-r28s=""
+          CONFIG_ALL_KMODS=y
+          CONFIG_DEVEL=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          CONFIG_AUTOREMOVE=y
+          CONFIG_COLLECT_KERNEL_DEBUG=y
+          CONFIG_IMAGEOPT=y
+          # CONFIG_KERNEL_KALLSYMS is not set
+          # Base LuCI + HTTPS
+          CONFIG_PACKAGE_attendedsysupgrade-common=y
+          CONFIG_PACKAGE_cgi-io=y
+          CONFIG_PACKAGE_libiwinfo=y
+          CONFIG_PACKAGE_libiwinfo-data=y
+          CONFIG_PACKAGE_liblucihttp=y
+          CONFIG_PACKAGE_liblucihttp-ucode=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-app-attendedsysupgrade=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-app-package-manager=y
+          CONFIG_PACKAGE_luci-base=y
+          CONFIG_PACKAGE_luci-lib-uqr=y
+          CONFIG_PACKAGE_luci-light=y
+          CONFIG_PACKAGE_luci-mod-admin-full=y
+          CONFIG_PACKAGE_luci-mod-network=y
+          CONFIG_PACKAGE_luci-mod-status=y
+          CONFIG_PACKAGE_luci-mod-system=y
+          CONFIG_PACKAGE_luci-proto-ipv6=y
+          CONFIG_PACKAGE_luci-proto-ppp=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-theme-bootstrap=y
+          CONFIG_PACKAGE_owut=y
+          CONFIG_PACKAGE_px5g-mbedtls=y
+          CONFIG_PACKAGE_rpcd=y
+          CONFIG_PACKAGE_rpcd-mod-file=y
+          CONFIG_PACKAGE_rpcd-mod-iwinfo=y
+          CONFIG_PACKAGE_rpcd-mod-luci=y
+          CONFIG_PACKAGE_rpcd-mod-rpcsys=y
+          CONFIG_PACKAGE_rpcd-mod-rrdns=y
+          CONFIG_PACKAGE_rpcd-mod-ucode=y
+          CONFIG_PACKAGE_ucode-mod-html=y
+          CONFIG_PACKAGE_ucode-mod-log=y
+          CONFIG_PACKAGE_ucode-mod-math=y
+          CONFIG_PACKAGE_ucode-mod-uclient=y
+          CONFIG_PACKAGE_uhttpd=y
+          CONFIG_PACKAGE_uhttpd-mod-ubus=y
+          # 1. AmneziaWG 3.1 (Slava-Shchipunov/awg-openwrt)
+          CONFIG_PACKAGE_kmod-amneziawg=y
+          CONFIG_PACKAGE_amneziawg-tools=y
+          CONFIG_PACKAGE_luci-proto-amneziawg=y
+          CONFIG_PACKAGE_luci-i18n-amneziawg-ru=y
+          # Built-in AIC8800D80 SDIO Wi-Fi 6 / BT (matching vermagic!)
+          CONFIG_PACKAGE_kmod-aic8800-sdio=y
+          CONFIG_PACKAGE_aic8800-sdio-firmware=y
+          CONFIG_AIC8800_SDIO_BT_SUPPORT=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          # CONFIG_PACKAGE_kmod-aic8800-pcie is not set
+          # CONFIG_PACKAGE_kmod-aic8800-usb is not set
+          # CONFIG_PACKAGE_kmod-aic8800-btusb is not set
+          # CONFIG_PACKAGE_aic8800-pcie-firmware is not set
+          # CONFIG_PACKAGE_aic8800-usb-firmware is not set
+          # 2. Replace dnsmasq with dnsmasq-full
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+          # 3. USB modems
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_luci-proto-mbim=y
+          CONFIG_PACKAGE_mbim-utils=y
+          CONFIG_PACKAGE_qmi-utils=y
+          CONFIG_PACKAGE_luci-proto-qmi=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          # 4. Extra requested packages
+          CONFIG_PACKAGE_xtables-nft=y
+          CONFIG_PACKAGE_kmod-ath9k-htc=y
+          CONFIG_PACKAGE_ath9k-htc-firmware=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_ttyd=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_socat=y
+          CONFIG_PACKAGE_luci-app-advanced-reboot=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_openconnect=y
+          CONFIG_OPENCONNECT_OPENSSL=y
+          # CONFIG_OPENCONNECT_GNUTLS is not set
+          CONFIG_PACKAGE_luci-proto-openconnect=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_parted=y
+          CONFIG_PACKAGE_losetup=y
+          CONFIG_PACKAGE_resize2fs=y
+          CONFIG_PACKAGE_blkid=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          # Version / build metadata
+          CONFIG_REPRODUCIBLE_DEBUG_INFO=y
+          CONFIG_VERSIONOPT=y
+          CONFIG_VERSION_BUG_URL=""
+          CONFIG_VERSION_CODE=""
+          CONFIG_VERSION_DIST="OpenWrt"
+          CONFIG_VERSION_FILENAMES=y
+          CONFIG_VERSION_FIRMWARE_URL=""
+          CONFIG_VERSION_HOME_URL=""
+          CONFIG_VERSION_HWREV=""
+          CONFIG_VERSION_MANUFACTURER=""
+          CONFIG_VERSION_MANUFACTURER_URL=""
+          CONFIG_VERSION_NUMBER=""
+          CONFIG_VERSION_PRODUCT=""
+          CONFIG_VERSION_REPO="https://downloads.openwrt.org/releases/25.12.7"
+          CONFIG_VERSION_SUPPORT_URL=""
+          CONFIG_BUILD_LOG=y
+          EOF
+          make defconfig
+
+          fail=0
+          grep -qE "^CONFIG_TARGET(_DEVICE)?_rockchip_armv8_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::${DEVICE} is not selected"; fail=1; }
+          grep -qx 'CONFIG_ALL_KMODS=y' .config || { echo "::error::CONFIG_ALL_KMODS lost"; fail=1; }
+          grep -qx 'CONFIG_PACKAGE_luci=y' .config || { echo "::error::LuCI lost"; fail=1; }
+          grep -qE '^CONFIG_PACKAGE_kmod-r8169=[ym]' .config \
+            || { echo "::error::kmod-r8169 missing"; fail=1; }
+
+          if grep -qx 'CONFIG_PACKAGE_dnsmasq=y' .config; then
+            echo "::error::plain dnsmasq is still enabled alongside dnsmasq-full"
+            fail=1
+          fi
+
+          REQUIRED_PKGS="
+            kmod-amneziawg amneziawg-tools luci-proto-amneziawg luci-i18n-amneziawg-ru
+            kmod-aic8800-sdio aic8800-sdio-firmware wpad-basic-mbedtls
+            dnsmasq-full
+            usbutils kmod-usb-net-cdc-mbim luci-proto-mbim mbim-utils
+            qmi-utils luci-proto-qmi kmod-usb-net-qmi-wwan
+            kmod-usb-serial-option kmod-usb-net-rndis
+            xtables-nft kmod-ath9k-htc ath9k-htc-firmware
+            nano ttyd luci-app-ttyd socat luci-app-advanced-reboot
+            htop openconnect luci-proto-openconnect curl ethtool
+            parted losetup resize2fs blkid kmod-nft-tproxy
+          "
+          for p in $REQUIRED_PKGS; do
+            if grep -qx "CONFIG_PACKAGE_${p}=y" .config; then
+              echo "  OK: ${p}=y"
+            else
+              echo "::error::package ${p} did not survive defconfig as =y!"
+              grep -E "CONFIG_PACKAGE_${p}(=|\b)" .config || true
+              fail=1
+            fi
+          done
+
+          for p in kmod-aic8800-pcie kmod-aic8800-usb kmod-aic8800-btusb \
+                   aic8800-pcie-firmware aic8800-usb-firmware; do
+            if grep -qE "^CONFIG_PACKAGE_$p=[ym]" .config; then
+              echo "::error::$p came back on after defconfig"
+              fail=1
+            fi
+          done
+
+          grep -qx 'CONFIG_OPENCONNECT_OPENSSL=y' .config \
+            || { echo "::error::CONFIG_OPENCONNECT_OPENSSL did not stay enabled"; fail=1; }
+
+          curl -fsSL --retry 3 -o /tmp/config.buildinfo "$CONFIG_BUILDINFO_URL"
+          echo "$CONFIG_BUILDINFO_SHA256  /tmp/config.buildinfo" | sha256sum -c -
+          { grep -E '^(# )?CONFIG_KERNEL_' /tmp/config.buildinfo \
+            | grep -vE 'CONFIG_KERNEL_BUILD_(USER|DOMAIN)' || true; } > /tmp/kernel-opts.want
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            grep -qxF -- "$line" .config \
+              || { echo "::error::official kernel option not in our .config: $line"; fail=1; }
+          done < /tmp/kernel-opts.want
+          [ "$fail" = 0 ] || exit 1
+          echo "All requested packages, AWG 3.1, AIC8800, and kernel options verified"
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j8
+
+      - name: Build tools
+        working-directory: openwrt
+        run: |
+          make tools/install -j$(nproc) \
+            ${{ inputs.verbose == 'true' && 'V=s' || '' }} || \
+            make tools/install -j1 V=s
+
+      - name: Build toolchain
+        working-directory: openwrt
+        run: |
+          make toolchain/install -j$(nproc) \
+            ${{ inputs.verbose == 'true' && 'V=s' || '' }} || \
+            make toolchain/install -j1 V=s
+
+      - name: Prepare the kernel tree
+        working-directory: openwrt
+        run: |
+          make target/linux/prepare -j$(nproc) V=s 2>&1 | tail -80
+          KSRC=$(find build_dir/target-* -maxdepth 2 -type d -name 'linux-6.12*' | head -1)
+          [ -n "$KSRC" ] || { echo "::error::prepared kernel tree not found"; exit 1; }
+          DTSF="$KSRC/arch/arm64/boot/dts/rockchip/${DTS}.dts"
+          [ -f "$DTSF" ] || { echo "::error::${DTS}.dts missing"; exit 1; }
+          grep -q "${DTS}.dtb" "$KSRC/arch/arm64/boot/dts/rockchip/Makefile" \
+            || { echo "::error::${DTS}.dtb missing from Makefile"; exit 1; }
+          grep -q 'led-boot = &sys_led;' "$DTSF" \
+            || { echo "::error::LED aliases missing"; exit 1; }
+          echo "both DTS patches applied"
+
+      - name: Build kernel and modules
+        working-directory: openwrt
+        run: make target/linux/compile -j$(nproc) ${{ inputs.verbose == 'true' && 'V=s' || '' }}
+
+      - name: Record vermagic
+        working-directory: openwrt
+        run: |
+          VM=$(find build_dir -name '.vermagic' 2>/dev/null | head -1)
+          [ -n "$VM" ] || { echo "::error::no .vermagic found in build_dir"; exit 1; }
+          ACTUAL=$(cat "$VM")
+          echo "computed vermagic: $ACTUAL"
+          echo "official vermagic: $OFFICIAL_VERMAGIC"
+          echo "ACTUAL_VERMAGIC=$ACTUAL" >> "$GITHUB_ENV"
+          if [ "$ACTUAL" != "$OFFICIAL_VERMAGIC" ]; then
+            echo "::warning::vermagic is $ACTUAL (official 25.12.7 is $OFFICIAL_VERMAGIC). Use the kmods-*.tar.gz shipped with this release; AWG 3.1 and AIC8800 are built directly against this kernel."
+          fi
+
+      - name: Build AWG 3.1 and AIC8800 packages first (fail fast with V=s)
+        working-directory: openwrt
+        run: |
+          make package/luci-proto-amneziawg/compile -j$(nproc) V=s
+          make package/aic8800/compile -j$(nproc) V=s
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: make -j$(nproc) ${{ inputs.verbose == 'true' && 'V=s' || '' }}
+
+      - name: Verify built DTB, AWG 3.1, and AIC8800 modules
+        working-directory: openwrt
+        run: |
+          fail=0
+          KDTB=$(find build_dir -name "image-${DTS}.dtb" 2>/dev/null | head -1)
+          [ -n "$KDTB" ] || KDTB=$(find build_dir -name "${DTS}.dtb" 2>/dev/null | head -1)
+          [ -n "$KDTB" ] || { echo "::error::no ${DTS}.dtb found"; exit 1; }
+          dtc -I dtb -O dts "$KDTB" > /tmp/r28s.dts 2>/dev/null \
+            || { echo "::error::DTB does not decompile"; exit 1; }
+          grep -q 'model = "FriendlyElec NanoPi R28S"' /tmp/r28s.dts \
+            || { echo "::error::DTB model string is wrong"; fail=1; }
+          node_ok() {
+            awk -v n="$1" '
+              $0 ~ "^\t*"n" \\{" { d=1 }
+              d && /status = "okay"/ { found=1 }
+              d && /^\t*\};/ { d=0 }
+              END { exit !found }
+            ' /tmp/r28s.dts
+          }
+          for n in "ethernet@ffbe0000" "pcie@fe000000" "phy@ffdc0000"; do
+            node_ok "$n" || { echo "::error::$n is not enabled in the DTB"; fail=1; }
+          done
+
+          for m in amneziawg aic8800_bsp aic8800_fdrv; do
+            f=$(find build_dir -name "$m.ko" 2>/dev/null | head -1) || true
+            if [ -z "$f" ]; then
+              echo "::error::$m.ko was not built"
+              fail=1
+            else
+              vm=$(strings "$f" | grep -m1 '^vermagic=') || true
+              echo "--- $m.ko: ${vm:-(no vermagic)}"
+            fi
+          done
+          [ "$fail" = 0 ] || exit 1
+          echo "DTB, AWG 3.1, and AIC8800 modules verified"
+
+      - name: List output
+        if: always()
+        working-directory: openwrt
+        run: |
+          echo "----- ${TARGET_DIR} -----"
+          ls -lh "${TARGET_DIR}/" || true
+          df -h
+
+      - name: Collect artifacts
+        if: success()
+        working-directory: openwrt
+        run: |
+          mkdir -p artifacts
+          cp -v "${TARGET_DIR}"/*nanopi-r28s* artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/sha256sums artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/profiles.json artifacts/ 2>/dev/null || true
+          cp -v .config artifacts/build.config 2>/dev/null || true
+          # Also attach standalone AWG 3.1 and AIC8800 .apk packages for convenience.
+          find bin -name '*amneziawg*.apk' -exec cp -v {} artifacts/ \;
+          find bin -name '*aic8800*.apk' -exec cp -v {} artifacts/ \;
+          PKGDIR="${TARGET_DIR}/packages"
+          if [ -d "$PKGDIR" ] && ls "$PKGDIR"/kmod-*.apk >/dev/null 2>&1; then
+            echo "kmod packages: $(ls "$PKGDIR"/kmod-*.apk | wc -l), total $(du -sh "$PKGDIR" | cut -f1)"
+            tar -czf "artifacts/kmods-${EXPECTED_KERNEL}-${ACTUAL_VERMAGIC}.tar.gz" -C "$PKGDIR" .
+          else
+            echo "::error::no kmod packages found under $PKGDIR"
+            exit 1
+          fi
+          ls -lh artifacts/
+          ls artifacts/ | grep -q 'sysupgrade.img.gz' \
+            || { echo "::error::no sysupgrade image was produced"; exit 1; }
+
+      - name: Upload artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanopi-r28s-25.12.7-full-${{ github.ref_name }}
+          path: openwrt/artifacts/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('nanopi-r28s-25.12.7-full-build-{0}', github.run_number) }}
+          name: FriendlyElec NanoPi R28S - OpenWrt 25.12.7 + AWG 3.1 + AIC8800 + Full Packages (${{ github.ref_name }})
+          files: openwrt/artifacts/*
+          body: |
+            OpenWrt **25.12.7** (`r33553-be3d18fc70`) for **FriendlyElec NanoPi R28S** (Rockchip RK3528A) with **built-in AmneziaWG 3.1**, **built-in AIC8800D80 Wi-Fi 6 / BT**, and integrated packages.
+
+            ### Integrated packages
+
+            1. **AmneziaWG 3.1** (`Slava-Shchipunov/awg-openwrt`): `kmod-amneziawg`, `amneziawg-tools`, `luci-proto-amneziawg`, `luci-i18n-amneziawg-ru`
+            2. **Wi-Fi 6 / BT (built-in, matching vermagic):** `kmod-aic8800-sdio`, `aic8800-sdio-firmware`, `wpad-basic-mbedtls` (`AIC8800_SDIO_BT_SUPPORT=y`)
+            3. **DNS/DHCP:** `dnsmasq-full` (replaces `dnsmasq`)
+            4. **USB modems:** `usbutils`, `kmod-usb-net-cdc-mbim`, `luci-proto-mbim`, `mbim-utils`, `qmi-utils`, `luci-proto-qmi`, `kmod-usb-net-qmi-wwan`, `kmod-usb-serial-option`, `kmod-usb-net-rndis`
+            5. **Extra:** `xtables-nft`, `kmod-ath9k-htc`, `ath9k-htc-firmware`, `nano`, `ttyd`, `luci-app-ttyd`, `socat`, `luci-app-advanced-reboot`, `htop`, `openconnect` (OpenSSL backend), `luci-proto-openconnect`, `curl`, `ethtool`, `parted`, `losetup`, `resize2fs`, `blkid`, `kmod-nft-tproxy`
+
+            ### Flashing
+
+            Write `*-squashfs-sysupgrade.img.gz` (gunzipped) to a microSD card and boot from it, or flash to eMMC over USB-C in maskrom mode with `rkdeveloptool`. Serial console: **1500000 8N1**.
+
+            ### Kernel modules (`kmods`)
+
+            Kernel vermagic of this build: `${{ env.EXPECTED_KERNEL }}-${{ env.ACTUAL_VERMAGIC }}` (official 25.12.7 `rockchip/armv8`: `${{ env.EXPECTED_KERNEL }}-${{ env.OFFICIAL_VERMAGIC }}`).
+            **Use `kmods-*.tar.gz` shipped in this release** for matching kernel modules.
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-r28s-full-${{ github.ref_name }}
+          path: |
+            openwrt/logs/
+            openwrt/.config
+          retention-days: 14
+          if-no-files-found: ignore

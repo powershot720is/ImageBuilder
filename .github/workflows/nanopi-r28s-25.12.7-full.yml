@@ -306,7 +306,6 @@ jobs:
           CONFIG_PACKAGE_kmod-amneziawg=y
           CONFIG_PACKAGE_amneziawg-tools=y
           CONFIG_PACKAGE_luci-proto-amneziawg=y
-          CONFIG_PACKAGE_luci-i18n-amneziawg-ru=y
           # Built-in AIC8800D80 SDIO Wi-Fi 6 / BT (matching vermagic!)
           CONFIG_PACKAGE_kmod-aic8800-sdio=y
           CONFIG_PACKAGE_aic8800-sdio-firmware=y
@@ -385,7 +384,7 @@ jobs:
           fi
 
           REQUIRED_PKGS="
-            kmod-amneziawg amneziawg-tools luci-proto-amneziawg luci-i18n-amneziawg-ru
+            kmod-amneziawg amneziawg-tools luci-proto-amneziawg
             kmod-aic8800-sdio aic8800-sdio-firmware wpad-basic-mbedtls
             dnsmasq-full
             usbutils kmod-usb-net-cdc-mbim luci-proto-mbim mbim-utils
@@ -577,7 +576,7 @@ jobs:
 
             ### Integrated packages
 
-            1. **AmneziaWG 3.1** (`Slava-Shchipunov/awg-openwrt`): `kmod-amneziawg`, `amneziawg-tools`, `luci-proto-amneziawg`, `luci-i18n-amneziawg-ru`
+            1. **AmneziaWG 3.1** (`Slava-Shchipunov/awg-openwrt`): `kmod-amneziawg`, `amneziawg-tools`, `luci-proto-amneziawg`
             2. **Wi-Fi 6 / BT (built-in, matching vermagic):** `kmod-aic8800-sdio`, `aic8800-sdio-firmware`, `wpad-basic-mbedtls` (`AIC8800_SDIO_BT_SUPPORT=y`)
             3. **DNS/DHCP:** `dnsmasq-full` (replaces `dnsmasq`)
             4. **USB modems:** `usbutils`, `kmod-usb-net-cdc-mbim`, `luci-proto-mbim`, `mbim-utils`, `qmi-utils`, `luci-proto-qmi`, `kmod-usb-net-qmi-wwan`, `kmod-usb-serial-option`, `kmod-usb-net-rndis`

@@ -1,0 +1,510 @@
+name: Build ASUS RT-AC57U V2 AWG 3.1 (OpenWrt 25.12.7 + QCN5502 + Extra Packages)
+# Self-contained GitHub Actions workflow for ASUS RT-AC57U V2 (RT-AC59U)
+# OpenWrt 25.12.7 with QCN5502 2.4 GHz Wi-Fi (PR #24342 / #9389),
+# AmneziaWG 3.1 (Slava-Shchipunov/awg-openwrt) INSTEAD of openconnect/luci-proto-openconnect
+# to save ~800 KB on 16 MB flash, and integrated packages:
+#   1. Extroot: block-mount, kmod-fs-ext4, e2fsprogs, kmod-usb-storage
+#   2. USB network printing: kmod-usb-printer, p910nd, luci-app-p910nd
+#   3. dnsmasq -> dnsmasq-full
+#   4. USB modems: usbutils, kmod-usb-net-cdc-mbim, luci-proto-mbim, mbim-utils,
+#      qmi-utils, luci-proto-qmi, kmod-usb-net-qmi-wwan,
+#      kmod-usb-serial-option, kmod-usb-net-rndis
+#   5. Extra: xtables-nft, nano, ttyd, luci-app-ttyd, socat,
+#      luci-app-advanced-reboot, htop, curl, ethtool, kmod-nft-tproxy, irqbalance
+#   6. AmneziaWG 3.1 (built directly against this image's kernel):
+#      kmod-amneziawg, amneziawg-tools, luci-proto-amneziawg
+
+on:
+  workflow_dispatch:
+    inputs:
+      verbose:
+        description: "Verbose make (V=s)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      awg_ref:
+        description: "Slava-Shchipunov/awg-openwrt ref (commit/branch/tag)"
+        required: false
+        default: "7125b719f73e34e45432a6c4fa34f28eec35a05c"
+        type: string
+  push:
+    tags:
+      - 'asus-rt-ac57u-v2-25.12.7-awg-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENWRT_VERSION: "25.12.7"
+  OPENWRT_TAG: "v25.12.7"
+  OPENWRT_BASE_COMMIT: "9b2171e9c4934faed2e074f9075c26686b55b505"
+  DEVICE: asus_rt-ac59u
+  TARGET_DIR: bin/targets/ath79/generic
+  DTS: qcn5502_asus_rt-ac59u
+  EXPECTED_KERNEL: 6.12.122-1
+  EXPECTED_VERMAGIC: 22ab42ff01a919b2acd94f7f9a9b8952
+  QCN5502_PATCH_URL: https://github.com/deralmas/openwrt/commit/ad406930f4bce6f9be25f857214fcfd56a028425.patch
+  QCN5502_PATCH_SHA256: 0447351a7cca9c85948b035bdcf1c43b05f092bc11873cd2d48c27e1be5e4c54
+  CONFIG_BUILDINFO_URL: https://downloads.openwrt.org/releases/25.12.7/targets/ath79/generic/config.buildinfo
+  CONFIG_BUILDINFO_SHA256: 1d1ddf792d034af47e444c07c461acdb344fad07bf807425bbc7db502b5f460f
+
+jobs:
+  build:
+    name: ath79/generic RT-AC57U v2 AWG 3.1 (25.12.7)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Maximize build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/share/swift || true
+          sudo docker image prune --all --force || true
+          sudo apt-get clean || true
+          df -h
+
+      - name: Install build dependencies
+        timeout-minutes: 10
+        run: |
+          APT_OPTS="-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          ok=0
+          for i in 1 2 3; do
+            if sudo apt-get $APT_OPTS update && \
+               sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y --no-install-recommends \
+                 build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+                 gettext git libncurses-dev libssl-dev python3-setuptools \
+                 python3-dev python3 rsync swig unzip zlib1g-dev \
+                 file wget zstd ccache ecj fastjar java-propose-classpath libelf-dev \
+                 libncursesw5-dev libdw-dev liblz4-dev libzstd-dev libxml-parser-perl \
+                 device-tree-compiler curl; then
+              ok=1
+              break
+            fi
+            echo "apt-get failed (attempt $i), retrying..."
+            sleep 10
+          done
+          [ "$ok" = 1 ] || { echo "::error::apt-get failed after 3 attempts"; exit 1; }
+
+      - name: Clone OpenWrt v25.12.7 and AWG 3.1 sources
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "$OPENWRT_TAG" https://github.com/openwrt/openwrt.git openwrt
+          ACTUAL_COMMIT=$(git -C openwrt rev-parse HEAD)
+          echo "OpenWrt commit: $ACTUAL_COMMIT"
+          if [ "$ACTUAL_COMMIT" != "$OPENWRT_BASE_COMMIT" ]; then
+            echo "::error::expected $OPENWRT_TAG commit $OPENWRT_BASE_COMMIT, got $ACTUAL_COMMIT"
+            exit 1
+          fi
+
+          AWG_REF="${{ inputs.awg_ref || '7125b719f73e34e45432a6c4fa34f28eec35a05c' }}"
+          git clone https://github.com/Slava-Shchipunov/awg-openwrt.git awg-src
+          git -C awg-src checkout "$AWG_REF"
+          echo "awg-openwrt commit:"
+          git -C awg-src log -1 --oneline
+
+      - name: Apply QCN5502 2.4 GHz Wi-Fi patch (PR #24342 / #9389)
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/qcn5502.patch "$QCN5502_PATCH_URL"
+          echo "$QCN5502_PATCH_SHA256  /tmp/qcn5502.patch" | sha256sum -c -
+
+          git apply --check \
+            --exclude=package/kernel/mac80211/Makefile \
+            --exclude=package/network/config/wifi-scripts/Makefile \
+            /tmp/qcn5502.patch
+          git apply \
+            --exclude=package/kernel/mac80211/Makefile \
+            --exclude=package/network/config/wifi-scripts/Makefile \
+            /tmp/qcn5502.patch
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, sys
+
+          def bump_pkg_release(path: str) -> None:
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              m = re.search(r"^(PKG_RELEASE:=)(\d+)$", text, flags=re.M)
+              if not m:
+                  print(f"::error::PKG_RELEASE not found in {path}", file=sys.stderr)
+                  sys.exit(1)
+              old = int(m.group(2))
+              new = old + 1
+              text = text[:m.start(2)] + str(new) + text[m.end(2):]
+              p.write_text(text, encoding="utf-8")
+              print(f"{path}: PKG_RELEASE {old} -> {new}")
+
+          bump_pkg_release("package/kernel/mac80211/Makefile")
+          bump_pkg_release("package/network/config/wifi-scripts/Makefile")
+          PY
+
+      - name: Assert QCN5502 patch and kernel config integrity
+        working-directory: openwrt
+        run: |
+          fail=0
+          chk() { [ -e "$1" ] || { echo "::error::missing $1"; fail=1; }; }
+          chk package/kernel/mac80211/patches/ath9k/004-wifi-ath9k-basic-support-for-QCN550x.patch
+          chk package/kernel/mac80211/patches/ath9k/009-wifi-ath9k-add-QCN550x-eeprom.patch
+          DTSI=target/linux/ath79/dts/qcn5502_asus.dtsi
+          grep -q 'compatible = "qca,qcn5502-wifi";' "$DTSI" \
+            || { echo "::error::$DTSI missing qca,qcn5502-wifi compatible"; fail=1; }
+          grep -q 'reg = <0x1000 0x540>;' "$DTSI" \
+            || { echo "::error::$DTSI cal@1000 size was not updated to 0x540"; fail=1; }
+          grep -q 'qca,qcn5502-wifi' package/network/config/wifi-scripts/files-ucode/usr/share/wifi_devices.json \
+            || { echo "::error::wifi_devices.json missing qca,qcn5502-wifi"; fail=1; }
+          grep -q 'DEVICE_ALT3_MODEL := RT-AC57U' target/linux/ath79/image/generic.mk \
+            || { echo "::error::asus_rt-ac59u no longer lists RT-AC57U v2"; fail=1; }
+          if git diff --quiet "$OPENWRT_BASE_COMMIT" -- target/linux/ath79/config-6.12 target/linux/ath79/generic/config-6.12 target/linux/generic/config-6.12; then
+            echo "kernel config untouched since v${OPENWRT_VERSION}"
+          else
+            echo "::error::kernel config differs from v${OPENWRT_VERSION}"
+            fail=1
+          fi
+          [ "$fail" = 0 ] || exit 1
+          echo "QCN5502 2.4 GHz Wi-Fi patch verified"
+
+      - name: Update feeds and add AWG 3.1 packages
+        working-directory: openwrt
+        run: |
+          for i in 1 2 3 4; do
+            ./scripts/feeds update -a && break
+            echo "feeds update failed (attempt $i), retrying"
+            rm -rf feeds
+            sleep 30
+          done
+          ./scripts/feeds install -a
+
+          # Same layout as Slava-Shchipunov/awg-openwrt build-module.yml.
+          cp -a ../awg-src/kmod-amneziawg package/
+          cp -a ../awg-src/amneziawg-tools package/
+          cp -a ../awg-src/luci-proto-amneziawg package/
+          ls -la package/kmod-amneziawg package/amneziawg-tools package/luci-proto-amneziawg
+
+      - name: Configure build (25.12.7 + RT-AC57U v2 + AWG 3.1 + extra packages)
+        working-directory: openwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_ath79=y
+          CONFIG_TARGET_ath79_generic=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_ath79_generic_DEVICE_asus_rt-ac59u=y
+          CONFIG_TARGET_DEVICE_PACKAGES_ath79_generic_DEVICE_asus_rt-ac59u=""
+          CONFIG_ALL_KMODS=y
+          CONFIG_DEVEL=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          CONFIG_AUTOREMOVE=y
+          CONFIG_COLLECT_KERNEL_DEBUG=y
+          CONFIG_IMAGEOPT=y
+          # CONFIG_KERNEL_KALLSYMS is not set
+          # Base LuCI + HTTPS
+          CONFIG_PACKAGE_attendedsysupgrade-common=y
+          CONFIG_PACKAGE_cgi-io=y
+          CONFIG_PACKAGE_libiwinfo=y
+          CONFIG_PACKAGE_libiwinfo-data=y
+          CONFIG_PACKAGE_liblucihttp=y
+          CONFIG_PACKAGE_liblucihttp-ucode=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-app-attendedsysupgrade=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-app-package-manager=y
+          CONFIG_PACKAGE_luci-base=y
+          CONFIG_PACKAGE_luci-lib-uqr=y
+          CONFIG_PACKAGE_luci-light=y
+          CONFIG_PACKAGE_luci-mod-admin-full=y
+          CONFIG_PACKAGE_luci-mod-network=y
+          CONFIG_PACKAGE_luci-mod-status=y
+          CONFIG_PACKAGE_luci-mod-system=y
+          CONFIG_PACKAGE_luci-proto-ipv6=y
+          CONFIG_PACKAGE_luci-proto-ppp=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-theme-bootstrap=y
+          CONFIG_PACKAGE_owut=y
+          CONFIG_PACKAGE_px5g-mbedtls=y
+          CONFIG_PACKAGE_rpcd=y
+          CONFIG_PACKAGE_rpcd-mod-file=y
+          CONFIG_PACKAGE_rpcd-mod-iwinfo=y
+          CONFIG_PACKAGE_rpcd-mod-luci=y
+          CONFIG_PACKAGE_rpcd-mod-rpcsys=y
+          CONFIG_PACKAGE_rpcd-mod-rrdns=y
+          CONFIG_PACKAGE_rpcd-mod-ucode=y
+          CONFIG_PACKAGE_ucode-mod-html=y
+          CONFIG_PACKAGE_ucode-mod-log=y
+          CONFIG_PACKAGE_ucode-mod-math=y
+          CONFIG_PACKAGE_ucode-mod-uclient=y
+          CONFIG_PACKAGE_uhttpd=y
+          CONFIG_PACKAGE_uhttpd-mod-ubus=y
+          # 1. Extroot
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          # 2. USB network printing
+          CONFIG_PACKAGE_kmod-usb-printer=y
+          CONFIG_PACKAGE_p910nd=y
+          CONFIG_PACKAGE_luci-app-p910nd=y
+          # 3. Replace dnsmasq with dnsmasq-full
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+          # 4. USB modems
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_luci-proto-mbim=y
+          CONFIG_PACKAGE_mbim-utils=y
+          CONFIG_PACKAGE_qmi-utils=y
+          CONFIG_PACKAGE_luci-proto-qmi=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          # 5. AmneziaWG 3.1 (replaces openconnect / luci-proto-openconnect)
+          CONFIG_PACKAGE_kmod-amneziawg=y
+          CONFIG_PACKAGE_amneziawg-tools=y
+          CONFIG_PACKAGE_luci-proto-amneziawg=y
+          # CONFIG_PACKAGE_openconnect is not set
+          # CONFIG_PACKAGE_luci-proto-openconnect is not set
+          # 6. Extra requested packages
+          CONFIG_PACKAGE_xtables-nft=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_ttyd=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_socat=y
+          CONFIG_PACKAGE_luci-app-advanced-reboot=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_irqbalance=y
+          # Build / version metadata
+          CONFIG_REPRODUCIBLE_DEBUG_INFO=y
+          CONFIG_VERSIONOPT=y
+          CONFIG_VERSION_BUG_URL=""
+          CONFIG_VERSION_CODE=""
+          CONFIG_VERSION_DIST="OpenWrt"
+          CONFIG_VERSION_FILENAMES=y
+          CONFIG_VERSION_FIRMWARE_URL=""
+          CONFIG_VERSION_HOME_URL=""
+          CONFIG_VERSION_HWREV=""
+          CONFIG_VERSION_MANUFACTURER=""
+          CONFIG_VERSION_MANUFACTURER_URL=""
+          CONFIG_VERSION_NUMBER=""
+          CONFIG_VERSION_PRODUCT=""
+          CONFIG_VERSION_REPO="https://downloads.openwrt.org/releases/25.12.7"
+          CONFIG_VERSION_SUPPORT_URL=""
+          CONFIG_BUILD_LOG=y
+          EOF
+          make defconfig
+
+          fail=0
+          grep -qE "^CONFIG_TARGET(_DEVICE)?_ath79_generic_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::${DEVICE} is not selected"; fail=1; }
+          grep -qx 'CONFIG_ALL_KMODS=y' .config || { echo "::error::CONFIG_ALL_KMODS lost"; fail=1; }
+          grep -qx 'CONFIG_PACKAGE_luci=y' .config || { echo "::error::LuCI lost"; fail=1; }
+          grep -qE '^CONFIG_PACKAGE_kmod-ath9k=[ym]' .config \
+            || { echo "::error::kmod-ath9k missing"; fail=1; }
+          grep -qE '^CONFIG_PACKAGE_kmod-ath10k-ct=[ym]' .config \
+            || { echo "::error::kmod-ath10k-ct missing"; fail=1; }
+
+          if grep -qx 'CONFIG_PACKAGE_dnsmasq=y' .config; then
+            echo "::error::plain dnsmasq is still enabled alongside dnsmasq-full"
+            fail=1
+          fi
+          for p in openconnect luci-proto-openconnect; do
+            if grep -qx "CONFIG_PACKAGE_${p}=y" .config; then
+              echo "::error::${p} should be disabled in AWG build"
+              fail=1
+            fi
+          done
+
+          REQUIRED_PKGS="
+            block-mount kmod-fs-ext4 e2fsprogs kmod-usb-storage
+            kmod-usb-printer p910nd luci-app-p910nd
+            dnsmasq-full
+            usbutils kmod-usb-net-cdc-mbim luci-proto-mbim mbim-utils
+            qmi-utils luci-proto-qmi kmod-usb-net-qmi-wwan
+            kmod-usb-serial-option kmod-usb-net-rndis
+            kmod-amneziawg amneziawg-tools luci-proto-amneziawg
+            xtables-nft nano ttyd luci-app-ttyd socat
+            luci-app-advanced-reboot htop
+            curl ethtool kmod-nft-tproxy irqbalance
+          "
+          for p in $REQUIRED_PKGS; do
+            if grep -qx "CONFIG_PACKAGE_${p}=y" .config; then
+              echo "  OK: ${p}=y"
+            else
+              echo "::error::package ${p} did not survive defconfig as =y!"
+              grep -E "CONFIG_PACKAGE_${p}(=|\b)" .config || true
+              fail=1
+            fi
+          done
+
+          curl -fsSL --retry 3 -o /tmp/config.buildinfo "$CONFIG_BUILDINFO_URL"
+          echo "$CONFIG_BUILDINFO_SHA256  /tmp/config.buildinfo" | sha256sum -c -
+          { grep -E '^(# )?CONFIG_KERNEL_' /tmp/config.buildinfo \
+            | grep -vE 'CONFIG_KERNEL_BUILD_(USER|DOMAIN)' || true; } > /tmp/kernel-opts.want
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            grep -qxF -- "$line" .config \
+              || { echo "::error::official kernel option not in our .config: $line"; fail=1; }
+          done < /tmp/kernel-opts.want
+          [ "$fail" = 0 ] || exit 1
+          echo "All requested packages, AWG 3.1, and kernel options verified"
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j8
+
+      - name: Build tools
+        working-directory: openwrt
+        run: |
+          make tools/install -j$(nproc) \
+            ${{ inputs.verbose == 'true' && 'V=s' || '' }} || \
+            make tools/install -j1 V=s
+
+      - name: Build toolchain
+        working-directory: openwrt
+        run: |
+          make toolchain/install -j$(nproc) \
+            ${{ inputs.verbose == 'true' && 'V=s' || '' }} || \
+            make toolchain/install -j1 V=s
+
+      - name: Build kernel and modules
+        working-directory: openwrt
+        run: make target/linux/compile -j$(nproc) ${{ inputs.verbose == 'true' && 'V=s' || '' }}
+
+      - name: Record vermagic
+        working-directory: openwrt
+        run: |
+          VM=$(find build_dir -name '.vermagic' 2>/dev/null | head -1)
+          [ -n "$VM" ] || { echo "::error::no .vermagic found in build_dir"; exit 1; }
+          ACTUAL=$(cat "$VM")
+          echo "computed vermagic: $ACTUAL"
+          echo "official vermagic: $EXPECTED_VERMAGIC"
+          echo "ACTUAL_VERMAGIC=$ACTUAL" >> "$GITHUB_ENV"
+          if [ "$ACTUAL" != "$EXPECTED_VERMAGIC" ]; then
+            echo "::warning::vermagic is $ACTUAL (official ath79/generic buildbot is $EXPECTED_VERMAGIC). Use the kmods-*.tar.gz archive shipped with this release."
+          fi
+
+      - name: Prepare mac80211 and build AWG 3.1 (fail fast with V=s)
+        working-directory: openwrt
+        run: |
+          make package/kernel/mac80211/prepare -j$(nproc) V=s 2>&1 | tail -80
+          make package/luci-proto-amneziawg/compile -j$(nproc) V=s
+
+      - name: Build firmware
+        working-directory: openwrt
+        run: make -j$(nproc) ${{ inputs.verbose == 'true' && 'V=s' || '' }}
+
+      - name: Verify QCN5502 Wi-Fi DTB and AWG 3.1 module
+        working-directory: openwrt
+        run: |
+          fail=0
+          KDTB=$(find build_dir -name "image-${DTS}.dtb" 2>/dev/null | head -1)
+          [ -n "$KDTB" ] || KDTB=$(find build_dir -name "${DTS}.dtb" 2>/dev/null | head -1)
+          [ -n "$KDTB" ] || { echo "::error::no ${DTS}.dtb found in build_dir"; exit 1; }
+          dtc -I dtb -O dts "$KDTB" > /tmp/ac59u.dts 2>/dev/null \
+            || { echo "::error::DTB does not decompile"; exit 1; }
+          grep -q 'compatible = "qca,qcn5502-wifi"' /tmp/ac59u.dts \
+            || { echo "::error::DTB missing qca,qcn5502-wifi compatible"; fail=1; }
+          awk '
+            /compatible = "qca,qcn5502-wifi"/ { d=1 }
+            d && /status = "okay"/ { found=1 }
+            d && /^\t*\};/ { d=0 }
+            END { exit !found }
+          ' /tmp/ac59u.dts || { echo "::error::qcn5502-wifi node is not status = okay"; fail=1; }
+
+          f=$(find build_dir -name 'amneziawg.ko' 2>/dev/null | head -1) || true
+          if [ -z "$f" ]; then
+            echo "::error::amneziawg.ko was not built"
+            fail=1
+          else
+            vm=$(strings "$f" | grep -m1 '^vermagic=') || true
+            echo "--- amneziawg.ko: ${vm:-(no vermagic)}"
+          fi
+          [ "$fail" = 0 ] || exit 1
+          echo "DTB OK: qcn5502-wifi enabled, amneziawg.ko verified"
+
+      - name: List output and check flash size
+        if: always()
+        working-directory: openwrt
+        run: |
+          echo "----- ${TARGET_DIR} -----"
+          ls -lh "${TARGET_DIR}/" || true
+          echo "----- rootfs size check (16000k = 16384000 bytes flash limit) -----"
+          find build_dir -maxdepth 3 -name 'root.squashfs' -exec ls -lh {} \; 2>/dev/null || true
+          df -h
+
+      - name: Collect artifacts
+        if: success()
+        working-directory: openwrt
+        run: |
+          mkdir -p artifacts
+          cp -v "${TARGET_DIR}"/*rt-ac59u*.bin artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/sha256sums artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/profiles.json artifacts/ 2>/dev/null || true
+          cp -v .config artifacts/build.config 2>/dev/null || true
+          # Also attach standalone AWG 3.1 .apk packages.
+          find bin -name '*amneziawg*.apk' -exec cp -v {} artifacts/ \;
+          PKGDIR="${TARGET_DIR}/packages"
+          if [ -d "$PKGDIR" ] && ls "$PKGDIR"/kmod-*.apk >/dev/null 2>&1; then
+            echo "kmod packages: $(ls "$PKGDIR"/kmod-*.apk | wc -l), total $(du -sh "$PKGDIR" | cut -f1)"
+            tar -czf "artifacts/kmods-${EXPECTED_KERNEL}-${ACTUAL_VERMAGIC}.tar.gz" -C "$PKGDIR" .
+          else
+            echo "::error::no kmod packages found under $PKGDIR"
+            exit 1
+          fi
+          ls -lh artifacts/
+          ls artifacts/ | grep -q 'asus_rt-ac59u-squashfs-sysupgrade.bin' \
+            || { echo "::error::no sysupgrade.bin produced (likely exceeded 16000k flash limit!)"; exit 1; }
+
+      - name: Upload artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asus-rt-ac57u-v2-25.12.7-awg-${{ github.ref_name }}
+          path: openwrt/artifacts/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('asus-rt-ac57u-v2-25.12.7-awg-build-{0}', github.run_number) }}
+          name: ASUS RT-AC57U V2 (RT-AC59U) - OpenWrt 25.12.7 + QCN5502 + AWG 3.1 (${{ github.ref_name }})
+          files: openwrt/artifacts/*
+          body: |
+            OpenWrt **25.12.7** (`r33553-be3d18fc70`) for **ASUS RT-AC57U V2** (profile `asus_rt-ac59u`, target `ath79/generic`) with **QCN5502 2.4 GHz Wi-Fi** (PR #24342 / #9389), **AmneziaWG 3.1** (replaces `openconnect` / `luci-proto-openconnect` to save flash), and integrated packages.
+
+            ### Integrated packages
+
+            1. **AmneziaWG 3.1** (`Slava-Shchipunov/awg-openwrt`): `kmod-amneziawg`, `amneziawg-tools`, `luci-proto-amneziawg`
+            2. **Extroot:** `block-mount`, `kmod-fs-ext4`, `e2fsprogs`, `kmod-usb-storage`
+            3. **USB network printing:** `kmod-usb-printer`, `p910nd`, `luci-app-p910nd`
+            4. **DNS/DHCP:** `dnsmasq-full` (replaces `dnsmasq`)
+            5. **USB modems:** `usbutils`, `kmod-usb-net-cdc-mbim`, `luci-proto-mbim`, `mbim-utils`, `qmi-utils`, `luci-proto-qmi`, `kmod-usb-net-qmi-wwan`, `kmod-usb-serial-option`, `kmod-usb-net-rndis`
+            6. **Extra:** `xtables-nft`, `nano`, `ttyd`, `luci-app-ttyd`, `socat`, `luci-app-advanced-reboot`, `htop`, `curl`, `ethtool`, `kmod-nft-tproxy`, `irqbalance`
+
+            ### Notes
+
+            * Kernel vermagic: `${{ env.EXPECTED_KERNEL }}-${{ env.ACTUAL_VERMAGIC }}` (official 25.12.7 `ath79/generic`: `${{ env.EXPECTED_KERNEL }}-${{ env.EXPECTED_VERMAGIC }}`).
+            * **Use `kmods-*.tar.gz` shipped in this release** for matching kernel modules, and **do not overwrite `kmod-ath9k` or `wifi-scripts`** with stock packages from the official feed.
+            * Flash `*-squashfs-sysupgrade.bin` from OpenWrt, or `*-squashfs-factory.bin` from stock ASUS firmware.
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-ac57u-v2-awg-${{ github.ref_name }}
+          path: |
+            openwrt/logs/
+            openwrt/.config
+          retention-days: 14
+          if-no-files-found: ignore
